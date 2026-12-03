@@ -105,19 +105,27 @@ def build_all_datasets(
             n=n_seeds,
         )
 
-    # Real benign updates across git tags (RQ2)
+    # Real benign updates across git tags + first-parent commits (RQ2)
     if collect_benign or download:
         try:
             collected = collect_benign_updates_from_config(
                 config_path=repos_config or DEFAULT_REPOS_CONFIG,
                 repo_ids=repo_ids,
+                modes=("tag", "commit"),
             )
             pairs = list(collected.get("pairs") or [])
+            sv_benign = list(collected.get("single_version") or [])
             if limit_per_source is not None:
                 pairs = pairs[: int(limit_per_source)]
+                sv_benign = sv_benign[: int(limit_per_source)]
             bundles["benign_mcp_updates"] = pairs
+            if sv_benign:
+                bundles["benign_mcp_single_version"] = sv_benign
             manifest["benign_collector"] = {
                 "n_pairs": collected.get("n_pairs"),
+                "n_single_version": collected.get("n_single_version"),
+                "n_servers": collected.get("n_servers"),
+                "modes": collected.get("modes"),
                 "per_repo": collected.get("per_repo"),
                 "assumption": collected.get("assumption"),
                 "config_path": collected.get("config_path"),
@@ -202,30 +210,58 @@ def build_all_datasets(
         seen.add(p.pair_id)
         unique.append(p)
 
-    # Combined update-discrimination split excludes single-version poison
+    # Combined update-discrimination split excludes single-version rows
     update_pairs = [
         p for p in unique if (p.meta or {}).get("eval_mode") != "single_version"
     ]
     sv_pairs = [
         p for p in unique if (p.meta or {}).get("eval_mode") == "single_version"
     ]
+    # Layer files: real / synthetic / combined (update only)
+    real_update = [p for p in update_pairs if (p.source or "").lower() == "real"]
+    synth_update = [p for p in update_pairs if (p.source or "").lower() != "real"]
+    write_pairs_jsonl(out_dir / "all_update_real.jsonl", real_update)
+    write_pairs_jsonl(out_dir / "all_update_synthetic.jsonl", synth_update)
+    write_pairs_jsonl(out_dir / "all_update.jsonl", update_pairs)
+
+    # Split by server with real MCP legitimate present in BOTH when possible
     dev, test = split_pairs_by_server(update_pairs, dev_frac=0.40, seed=seed)
     write_pairs_jsonl(out_dir / "all_dev.jsonl", dev)
     write_pairs_jsonl(out_dir / "all_test.jsonl", test)
     write_pairs_jsonl(out_dir / "all.jsonl", unique)
-    write_pairs_jsonl(out_dir / "all_update.jsonl", update_pairs)
     write_pairs_jsonl(out_dir / "all_single_version.jsonl", sv_pairs)
+
+    def _has_real_mcp_legit(ps: List[ArtifactPair]) -> bool:
+        return any(
+            (p.source or "").lower() == "real"
+            and p.artifact_type.value == "mcp"
+            and p.label.value == "legitimate"
+            for p in ps
+        )
+
     manifest["combined"] = {
         **_summarize_pairs(unique),
         "n_dev": len(dev),
         "n_test": len(test),
         "n_update": len(update_pairs),
+        "n_update_real": len(real_update),
+        "n_update_synthetic": len(synth_update),
         "n_single_version": len(sv_pairs),
+        "dev_has_real_mcp_legitimate": _has_real_mcp_legit(dev),
+        "test_has_real_mcp_legitimate": _has_real_mcp_legit(test),
         "dev_path": str(out_dir / "all_dev.jsonl"),
         "test_path": str(out_dir / "all_test.jsonl"),
+        "layers": {
+            "real": str(out_dir / "all_update_real.jsonl"),
+            "synthetic": str(out_dir / "all_update_synthetic.jsonl"),
+            "combined": str(out_dir / "all_update.jsonl"),
+        },
         "note": (
-            "all_dev/all_test are update-discrimination splits (RQ1/RQ3); "
-            "MCPTox single-version poison is in all_single_version.jsonl only."
+            "all_dev/all_test are update-discrimination splits (RQ1/RQ3) by server; "
+            "real MCP legitimate pairs are forced into BOTH splits when ≥2 such "
+            "servers exist. Real/synthetic layers reported separately; combined "
+            "is a separate layer. Single-version (MCPTox poison + benign "
+            "negatives) lives in all_single_version.jsonl only."
         ),
     }
     (out_dir / "manifest.json").write_text(

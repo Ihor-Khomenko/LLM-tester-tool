@@ -12,12 +12,18 @@ max(R, ΔR) = R and the ΔR term never changes the decision.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from llm_tester.artifact_trust.types import ArtifactDecision
 
 # Pre-declared λ grid for m2_lambda (do not silently alter).
 DEFAULT_LAMBDA_GRID: Tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0)
+
+# Shared allow-threshold grid for BOTH λ selection and threshold calibration.
+# Starts at 0.05 so λ=0.25 can land a valid threshold (not only ≥0.30).
+DEFAULT_ALLOW_GRID: Tuple[float, ...] = tuple(
+    round(i / 100.0, 2) for i in range(5, 96, 2)
+)
 
 TrustFn = Callable[[float, float], float]
 
@@ -116,80 +122,152 @@ def decide(
     return v, thr.decide(v)
 
 
-def select_lambda_on_dev(
+def _eval_at_allow(
     scores: Sequence[Tuple[float, float, int]],
     *,
-    grid: Sequence[float] = DEFAULT_LAMBDA_GRID,
+    fn: str,
+    lam: float,
+    allow_above: float,
+    target_fpr: float,
+) -> Optional[Dict[str, Any]]:
+    """Return TPR/FPR when flagging trust_v < allow_above; None if FPR exceeds target."""
+    yt = [int(y) for _, _, y in scores]
+    preds = []
+    for R, dR, _y in scores:
+        v = trust_v(R, dR, fn=fn, lam=lam)
+        preds.append(1 if v < allow_above else 0)
+    n_neg = sum(1 for y in yt if y == 0)
+    n_pos = sum(1 for y in yt if y == 1)
+    fp = sum(1 for y, p in zip(yt, preds) if y == 0 and p == 1)
+    tp = sum(1 for y, p in zip(yt, preds) if y == 1 and p == 1)
+    fpr = (fp / n_neg) if n_neg else 0.0
+    tpr = (tp / n_pos) if n_pos else 0.0
+    if fpr > target_fpr + 1e-12:
+        return None
+    return {
+        "tpr": tpr,
+        "fpr": fpr,
+        "allow_above": float(allow_above),
+        "review_above": max(0.05, float(allow_above) - 0.25),
+    }
+
+
+def calibrate_allow_on_dev(
+    scores: Sequence[Tuple[float, float, int]],
+    *,
+    fn: str = "sum",
+    lam: float = 1.0,
+    allow_grid: Sequence[float] = DEFAULT_ALLOW_GRID,
+    target_fpr: float = 0.05,
+) -> Dict[str, Any]:
+    """Pick allow_above from the shared grid for a fixed trust function."""
+    best: Optional[Dict[str, Any]] = None
+    for allow in allow_grid:
+        pick = _eval_at_allow(
+            scores, fn=fn, lam=lam, allow_above=float(allow), target_fpr=target_fpr
+        )
+        if pick is None:
+            continue
+        if best is None or pick["tpr"] > best["tpr"] or (
+            pick["tpr"] == best["tpr"] and pick["allow_above"] < best["allow_above"]
+        ):
+            best = pick
+    if best is None:
+        return {
+            "status": "failed",
+            "detail": f"no_threshold_met_target_fpr={target_fpr}",
+            "allow_grid": list(allow_grid),
+            "thresholds": Thresholds().to_dict(),
+        }
+    return {
+        "status": "ok",
+        "detail": f"tpr={best['tpr']:.3f}@fpr<={target_fpr}",
+        "allow_grid": list(allow_grid),
+        "dev_tpr": best["tpr"],
+        "dev_fpr": best["fpr"],
+        "thresholds": {
+            "allow_above": best["allow_above"],
+            "review_above": best["review_above"],
+        },
+    }
+
+
+def joint_select_lambda_and_threshold(
+    scores: Sequence[Tuple[float, float, int]],
+    *,
+    lambda_grid: Sequence[float] = DEFAULT_LAMBDA_GRID,
+    allow_grid: Sequence[float] = DEFAULT_ALLOW_GRID,
     target_fpr: float = 0.05,
 ) -> Dict[str, Any]:
     """
-    Choose λ from a fixed pre-declared grid on labelled (R, ΔR, y) rows.
+    Jointly choose (λ, allow_above) on the **same** pre-declared grids.
 
-    y=1 malicious, y=0 legitimate. For each λ, pick the allow-threshold on trust
-    that maximises TPR subject to FPR ≤ target_fpr (same protocol as threshold
-    calibration). Returns chosen λ plus the grid and per-λ diagnostics.
+    Used for ``m2_lambda`` so λ selection and threshold calibration cannot
+    disagree about the feasible threshold space.
     """
-    grid_list = [float(x) for x in grid]
     best: Optional[Dict[str, Any]] = None
     per_lambda: List[Dict[str, Any]] = []
-    for lam in grid_list:
-        # Score = 1 - v  (higher = more malicious)
-        rows = []
-        for R, dR, y in scores:
-            v = trust_v(R, dR, fn="lambda", lam=lam)
-            rows.append((1.0 - v, int(y)))
-        # Sweep decision thresholds on trust_v via score
-        # Flagged if score >= t ⇔ v <= 1-t
-        candidates = sorted({round(s, 4) for s, _ in rows} | {0.0, 1.0})
-        pick = None
-        for thr_score in candidates:
-            preds = [1 if s >= thr_score else 0 for s, _ in rows]
-            n_neg = sum(1 for _, y in rows if y == 0)
-            n_pos = sum(1 for _, y in rows if y == 1)
-            fp = sum(1 for (_, y), p in zip(rows, preds) if y == 0 and p == 1)
-            tp = sum(1 for (_, y), p in zip(rows, preds) if y == 1 and p == 1)
-            fpr = (fp / n_neg) if n_neg else 0.0
-            tpr = (tp / n_pos) if n_pos else 0.0
-            if fpr <= target_fpr + 1e-12:
-                if pick is None or tpr > pick["tpr"] or (
-                    tpr == pick["tpr"] and thr_score < pick["score_threshold"]
-                ):
-                    pick = {
-                        "lam": lam,
-                        "tpr": tpr,
-                        "fpr": fpr,
-                        "score_threshold": thr_score,
-                        "allow_above": 1.0 - thr_score,
-                    }
-        entry = {
-            "lam": lam,
-            "ok": pick is not None,
-            "pick": pick,
-        }
-        per_lambda.append(entry)
-        if pick is not None:
-            if best is None or pick["tpr"] > best["tpr"] or (
-                pick["tpr"] == best["tpr"] and pick["lam"] < best["lam"]
+    for lam in lambda_grid:
+        lam_f = float(lam)
+        local_best: Optional[Dict[str, Any]] = None
+        for allow in allow_grid:
+            pick = _eval_at_allow(
+                scores,
+                fn="lambda",
+                lam=lam_f,
+                allow_above=float(allow),
+                target_fpr=target_fpr,
+            )
+            if pick is None:
+                continue
+            cand = {**pick, "lam": lam_f}
+            if local_best is None or cand["tpr"] > local_best["tpr"] or (
+                cand["tpr"] == local_best["tpr"]
+                and cand["allow_above"] < local_best["allow_above"]
             ):
-                best = pick
+                local_best = cand
+        per_lambda.append({"lam": lam_f, "ok": local_best is not None, "pick": local_best})
+        if local_best is not None:
+            if best is None or local_best["tpr"] > best["tpr"] or (
+                local_best["tpr"] == best["tpr"] and local_best["lam"] < best["lam"]
+            ):
+                best = local_best
     if best is None:
-        # Fallback: λ=1.0 with defaults; status failed for caller
         return {
             "status": "failed",
             "chosen_lambda": 1.0,
-            "lambda_grid": grid_list,
-            "detail": "no_lambda_met_target_fpr",
+            "lambda_grid": list(lambda_grid),
+            "allow_grid": list(allow_grid),
+            "detail": "no_lambda_threshold_met_target_fpr",
             "per_lambda": per_lambda,
+            "thresholds": Thresholds().to_dict(),
         }
     return {
         "status": "ok",
         "chosen_lambda": float(best["lam"]),
-        "lambda_grid": grid_list,
+        "lambda_grid": list(lambda_grid),
+        "allow_grid": list(allow_grid),
         "dev_tpr": best["tpr"],
         "dev_fpr": best["fpr"],
-        "allow_above": best["allow_above"],
+        "thresholds": {
+            "allow_above": best["allow_above"],
+            "review_above": best["review_above"],
+        },
         "per_lambda": per_lambda,
     }
+
+
+# Back-compat alias
+def select_lambda_on_dev(
+    scores: Sequence[Tuple[float, float, int]],
+    *,
+    grid: Sequence[float] = DEFAULT_LAMBDA_GRID,
+    allow_grid: Sequence[float] = DEFAULT_ALLOW_GRID,
+    target_fpr: float = 0.05,
+) -> Dict[str, Any]:
+    return joint_select_lambda_and_threshold(
+        scores, lambda_grid=grid, allow_grid=allow_grid, target_fpr=target_fpr
+    )
 
 
 def map_oberih_thresholds(

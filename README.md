@@ -397,8 +397,13 @@ artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
   --systems m2_sum,m2_lambda,b0_hash,b1_t0,b2_a2 --embedder mock --judge mock --b3-mock --figures
 artifact-eval availability
 
-# Local Ollama on localhost (no paid APIs)
-artifact-eval build-datasets --collect-benign --generator ollama --gen-model qwen2.5:7b
+# Real benign MCP collector (tags + first-parent commits; 40–60 pinned repos)
+artifact-eval build-datasets --collect-benign --no-synthetic \
+  --out-dir data/artifact_trust_benign
+
+# Local Ollama on localhost (no paid APIs; prefer gen-model ≠ judge-model)
+artifact-eval build-datasets --collect-benign --generator ollama \
+  --gen-model qwen2.5:14b --judge-model qwen2.5:7b
 artifact-eval pilot --n 20 --embedder ollama --judge ollama \
   --judge-model qwen2.5:7b --embed-model nomic-embed-text \
   --out-dir runs/artifact_eval_pilot_ollama

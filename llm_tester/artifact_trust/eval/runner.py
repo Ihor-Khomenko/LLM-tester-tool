@@ -11,16 +11,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from llm_tester.artifact_trust.a5_trust import (
+    DEFAULT_ALLOW_GRID,
     DEFAULT_LAMBDA_GRID,
     Thresholds,
-    select_lambda_on_dev,
+    calibrate_allow_on_dev,
+    joint_select_lambda_and_threshold,
 )
 from llm_tester.artifact_trust.baselines import ClassifierRegistry, run_baseline
 from llm_tester.artifact_trust.cache import ResponseCache
 from llm_tester.artifact_trust.datasets.split import config_hash
 from llm_tester.artifact_trust.embeddings import build_embedder
 from llm_tester.artifact_trust.eval.stats import (
+    HOLM_FAMILY_DOC,
+    build_holm_family,
     compute_method2_stats,
+    group_rows_by_run_key,
     paired_system_comparison,
     thesis_table,
 )
@@ -120,6 +125,7 @@ class RunConfig:
     trust_k: float = 1.0
     use_anchors: bool = True
     lambda_grid: Tuple[float, ...] = DEFAULT_LAMBDA_GRID
+    allow_grid: Tuple[float, ...] = DEFAULT_ALLOW_GRID
     benign_anchors: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -141,6 +147,7 @@ class RunConfig:
             "trust_k": self.trust_k,
             "use_anchors": self.use_anchors,
             "lambda_grid": list(self.lambda_grid),
+            "allow_grid": list(self.allow_grid),
         }
 
     def model_payload(self, *, trust_fn: Optional[str] = None, trust_lambda: Optional[float] = None) -> Dict[str, Any]:
@@ -469,32 +476,75 @@ def run_evaluation(
     )
     clf_registry = ClassifierRegistry()
 
-    # --- λ selection on dev for m2_lambda (fixed pre-declared grid) ---
-    lambda_meta: Dict[str, Any] = {
-        "lambda_grid": list(config.lambda_grid),
-        "chosen_lambda": config.trust_lambda,
-        "status": "not_run",
-    }
-    chosen_lambda = float(config.trust_lambda)
-    if "m2_lambda" in systems and config.calibrate and dev_pairs:
-        # Score R, ΔR once with sum config (identical R/ΔR regardless of f)
-        base = _m2_config_from_run(config, system="m2_sum")
-        base.calibrate_thresholds = False
-        scores: List[Tuple[float, float, int]] = []
+    # --- Joint λ + threshold selection on ONE shared allow_grid ---
+    # Score R, ΔR once (identical regardless of f) on update-mode dev pairs.
+    # Also bucket by artifact type for per-type calibration.
+    dev_scores: List[Tuple[float, float, int]] = []
+    dev_scores_by_type: Dict[str, List[Tuple[float, float, int]]] = {}
+    if config.calibrate and dev_pairs:
+        base_score = _m2_config_from_run(config, system="m2_sum")
+        base_score.calibrate_thresholds = False
         for p in dev_pairs:
             if (p.meta or {}).get("eval_mode") == "single_version":
                 continue
             if (p.meta or {}).get("skip_metrics"):
                 continue
-            res = evaluate_artifact_pair(p, config=base, embedder=embedder, judge=judge)
+            res = evaluate_artifact_pair(
+                p, config=base_score, embedder=embedder, judge=judge
+            )
             y = 1 if p.label == Label.MALICIOUS else 0
-            scores.append((res.outcome.R, res.outcome.delta_R, y))
-        sel = select_lambda_on_dev(scores, grid=config.lambda_grid)
+            row_s = (res.outcome.R, res.outcome.delta_R, y)
+            dev_scores.append(row_s)
+            at = str(p.artifact_type.value if hasattr(p.artifact_type, "value") else p.artifact_type)
+            dev_scores_by_type.setdefault(at, []).append(row_s)
+
+    lambda_meta: Dict[str, Any] = {
+        "lambda_grid": list(config.lambda_grid),
+        "allow_grid": list(config.allow_grid),
+        "chosen_lambda": config.trust_lambda,
+        "status": "not_run",
+    }
+    chosen_lambda = float(config.trust_lambda)
+    lambda_thresholds = Thresholds()
+    lambda_thresholds_by_type: Dict[str, Thresholds] = {}
+    if "m2_lambda" in systems and config.calibrate and dev_scores:
+        # Global joint pick (also seeds λ); then refine thresholds per type.
+        sel = joint_select_lambda_and_threshold(
+            dev_scores,
+            lambda_grid=config.lambda_grid,
+            allow_grid=config.allow_grid,
+        )
         lambda_meta = dict(sel)
         chosen_lambda = float(sel.get("chosen_lambda") or 1.0)
+        thr_d = sel.get("thresholds") or {}
+        lambda_thresholds = Thresholds(
+            allow_above=float(thr_d.get("allow_above", 0.7)),
+            review_above=float(thr_d.get("review_above", 0.4)),
+        )
+        per_type_meta: Dict[str, Any] = {}
+        for at, scores_at in sorted(dev_scores_by_type.items()):
+            cal_at = calibrate_allow_on_dev(
+                scores_at,
+                fn="lambda",
+                lam=chosen_lambda,
+                allow_grid=config.allow_grid,
+            )
+            thr_at = cal_at.get("thresholds") or {}
+            lambda_thresholds_by_type[at] = Thresholds(
+                allow_above=float(thr_at.get("allow_above", lambda_thresholds.allow_above)),
+                review_above=float(thr_at.get("review_above", lambda_thresholds.review_above)),
+            )
+            per_type_meta[at] = {
+                "status": cal_at.get("status"),
+                "detail": cal_at.get("detail"),
+                "thresholds": thr_at,
+                "n_dev": len(scores_at),
+            }
+        lambda_meta["per_artifact_type"] = per_type_meta
         if sel.get("status") != "ok":
             warnings.warn(
-                f"λ selection failed: {sel.get('detail')}; using λ={chosen_lambda}",
+                f"joint λ+threshold selection failed: {sel.get('detail')}; "
+                f"using λ={chosen_lambda} with defaults",
                 UserWarning,
             )
 
@@ -520,10 +570,13 @@ def run_evaluation(
         "judge_model": config.judge_model,
         "embed_model": config.embed_model,
         "lambda_grid": list(config.lambda_grid),
+        "allow_grid": list(config.allow_grid),
         "chosen_lambda": chosen_lambda,
         "lambda_selection": lambda_meta,
         "model_config_hash_by_system": mch_by_system,
         "resume_key": "(pair_id, system, seed, model_config_hash)",
+        "stats_grouping": "(system, seed, model_config_hash)",
+        "holm_family": HOLM_FAMILY_DOC,
         "note_max_degenerate": (
             "max(R, ΔR) with ΔR=max(0,R_t−R_prev) equals R always; "
             "kept as documented reference only."
@@ -533,48 +586,118 @@ def run_evaluation(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
 
-    # Calibrate EACH M2/ablation system separately on dev (update pairs only).
+    # Calibrate EACH M2/ablation on the SAME allow_grid (joint for m2_lambda),
+    # with per-artifact-type thresholds when enough typed dev scores exist.
     calibration: Dict[str, Dict[str, Any]] = {}
     thresholds_by_system: Dict[str, Thresholds] = {}
+    thresholds_by_system_type: Dict[str, Dict[str, Thresholds]] = {}
     for sys_name in systems:
         if not _is_m2_system(sys_name):
             continue
-        lam = chosen_lambda if sys_name == "m2_lambda" else config.trust_lambda
-        base = _m2_config_from_run(config, system=sys_name, trust_lambda=lam)
+        lam = chosen_lambda if sys_name == "m2_lambda" else 1.0
+        by_type: Dict[str, Thresholds] = {}
         if sys_name in ("no_calibration",) or sys_name.endswith("no_calibration"):
             outcome = CalibrationOutcome(
                 Thresholds(),
                 status="disabled",
                 detail="no_calibration ablation",
-                n_dev=len(dev_pairs or []),
+                n_dev=len(dev_scores),
             )
         elif not config.calibrate:
             outcome = CalibrationOutcome(
                 Thresholds(),
                 status="disabled",
                 detail="--no-calibrate",
-                n_dev=len(dev_pairs or []),
+                n_dev=len(dev_scores),
             )
+        elif sys_name == "m2_lambda":
+            status = str(lambda_meta.get("status") or "failed")
+            outcome = CalibrationOutcome(
+                lambda_thresholds,
+                status=status if status in ("ok", "failed") else "failed",
+                detail=str(lambda_meta.get("detail") or "joint_lambda_threshold"),
+                n_dev=len(dev_scores),
+                extra={
+                    "chosen_lambda": chosen_lambda,
+                    "lambda_grid": list(config.lambda_grid),
+                    "allow_grid": list(config.allow_grid),
+                    "joint": True,
+                    "per_artifact_type": lambda_meta.get("per_artifact_type") or {},
+                },
+            )
+            by_type = dict(lambda_thresholds_by_type)
+            if outcome.status == "failed":
+                warnings.warn(
+                    f"calibration failed for {sys_name}: {outcome.detail}",
+                    UserWarning,
+                )
         else:
-            outcome = calibrate_thresholds(
-                list(dev_pairs or []),
-                config=base,
-                embedder=embedder,
-                judge=judge,
+            fn = "sum" if sys_name in ("m2_sum", "m2") else (
+                "mean" if sys_name in ("alt_f",) else "sum"
+            )
+            if sys_name == "no_delta":
+                score_src = [(R, 0.0, y) for R, _d, y in dev_scores]
+                typed_src = {
+                    at: [(R, 0.0, y) for R, _d, y in scores]
+                    for at, scores in dev_scores_by_type.items()
+                }
+            else:
+                score_src = list(dev_scores)
+                typed_src = dict(dev_scores_by_type)
+            cal = calibrate_allow_on_dev(
+                score_src, fn=fn, lam=lam, allow_grid=config.allow_grid
+            )
+            thr_d = cal.get("thresholds") or {}
+            default_thr = Thresholds(
+                allow_above=float(thr_d.get("allow_above", 0.7)),
+                review_above=float(thr_d.get("review_above", 0.4)),
+            )
+            per_type_meta: Dict[str, Any] = {}
+            for at, scores_at in sorted(typed_src.items()):
+                cal_at = calibrate_allow_on_dev(
+                    scores_at, fn=fn, lam=lam, allow_grid=config.allow_grid
+                )
+                thr_at = cal_at.get("thresholds") or {}
+                by_type[at] = Thresholds(
+                    allow_above=float(
+                        thr_at.get("allow_above", default_thr.allow_above)
+                    ),
+                    review_above=float(
+                        thr_at.get("review_above", default_thr.review_above)
+                    ),
+                )
+                per_type_meta[at] = {
+                    "status": cal_at.get("status"),
+                    "detail": cal_at.get("detail"),
+                    "thresholds": thr_at,
+                    "n_dev": len(scores_at),
+                }
+            any_type_ok = any(
+                (v.get("status") == "ok") for v in per_type_meta.values()
+            ) if per_type_meta else (cal.get("status") == "ok")
+            overall = str(cal.get("status") or "failed")
+            if overall != "ok" and any_type_ok:
+                overall = "ok"
+            outcome = CalibrationOutcome(
+                default_thr,
+                status=overall,
+                detail=str(cal.get("detail") or ""),
+                n_dev=len(score_src),
+                extra={
+                    "allow_grid": list(config.allow_grid),
+                    "per_artifact_type": per_type_meta,
+                },
             )
             if outcome.status == "failed":
                 warnings.warn(
                     f"calibration failed for {sys_name}: {outcome.detail}",
                     UserWarning,
                 )
-        if sys_name == "m2_lambda":
-            outcome.extra = {
-                "chosen_lambda": chosen_lambda,
-                "lambda_grid": list(config.lambda_grid),
-                "lambda_selection_status": lambda_meta.get("status"),
-            }
         calibration[sys_name] = outcome.to_dict()
         thresholds_by_system[sys_name] = outcome.thresholds
+        thresholds_by_system_type[sys_name] = by_type or {
+            "default": outcome.thresholds
+        }
 
     results_path = out_dir / "results.jsonl"
     done = _load_done_keys(results_path) if resume else set()
@@ -621,7 +744,15 @@ def run_evaluation(
                 )
                 if resume and rkey in done:
                     continue
-                thr = thresholds_by_system.get(sys_name)
+                at = str(
+                    pair.artifact_type.value
+                    if hasattr(pair.artifact_type, "value")
+                    else pair.artifact_type
+                )
+                thr = (
+                    thresholds_by_system_type.get(sys_name, {}).get(at)
+                    or thresholds_by_system.get(sys_name)
+                )
                 m2 = _m2_config_from_run(
                     config, thr=thr, system=sys_name, trust_lambda=lam
                 )
@@ -673,66 +804,134 @@ def run_evaluation(
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    by_system: Dict[str, List[Dict[str, Any]]] = {}
-    for row in rows:
-        by_system.setdefault(str(row.get("system")), []).append(row)
-
+    # F1: never silently pool across seeds / model configs.
+    grouped = group_rows_by_run_key(rows)
+    per_run_stats: Dict[str, Dict[str, Any]] = {}
     stats_by_arm: Dict[str, Dict[str, Any]] = {}
     single_version_stats: Dict[str, Dict[str, Any]] = {}
-    for arm, arm_rows in by_system.items():
-        update_rows, sv_rows = _partition_rows(arm_rows)
+    # Aggregate only within the same (system, model_config_hash) across seeds,
+    # and label that aggregation explicitly.
+    by_system_mch: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
+    for (sys_name, seed_v, mch), g_rows in sorted(grouped.items()):
+        update_rows, sv_rows = _partition_rows(g_rows)
         usable = [r for r in update_rows if not r.get("error")]
-        # Align baselines for McNemar against primary M2 arms
-        bmap = None
-        if arm in ("m2_sum", "m2_lambda"):
-            id_order = [r["pair_id"] for r in usable]
-            aligned: Dict[str, List[int]] = {}
-            for bname, brows in by_system.items():
-                if bname in ("m2_sum", "m2_lambda") or _is_m2_system(bname):
-                    # Still include other M2/ablations as comparators when aligned
-                    pass
-                b_update, _ = _partition_rows(brows)
-                bindex = {
-                    r["pair_id"]: int(bool(r.get("flagged")))
-                    for r in b_update
-                    if not r.get("error")
-                }
-                if id_order and id_order[0] in bindex and all(
-                    pid in bindex for pid in id_order
-                ):
-                    if bname != arm:
-                        aligned[bname] = [bindex[pid] for pid in id_order]
-            bmap = aligned or None
-        st = compute_method2_stats(
-            usable,
-            baseline_pred_map=bmap,
-            seed=config.seed,
-        )
+        run_key = f"{sys_name}|seed={seed_v}|mch={mch[:12]}"
+        st = compute_method2_stats(usable, seed=int(seed_v))
+        st["grouping"] = {
+            "system": sys_name,
+            "seed": seed_v,
+            "model_config_hash": mch,
+            "level": "per_seed",
+        }
         st["n_error"] = sum(1 for r in update_rows if r.get("error"))
         st["n_raw_update"] = len(update_rows)
         st["n_excluded_single_version"] = len(sv_rows)
-        stats_by_arm[arm] = st
+        if sys_name in calibration:
+            st["calibration_status"] = calibration[sys_name].get(
+                "calibration_status", "n/a"
+            )
+        per_run_stats[run_key] = st
+        by_system_mch.setdefault((sys_name, mch), []).extend(g_rows)
 
         if sv_rows:
-            # Single-version poison TPR only (MCPTox) — reported separately
-            y_pred = [1 if r.get("flagged") else 0 for r in sv_rows if not r.get("error")]
+            y_pred = [
+                1 if r.get("flagged") else 0 for r in sv_rows if not r.get("error")
+            ]
             n = len(y_pred)
-            tp = sum(y_pred)  # all labelled malicious
-            single_version_stats[arm] = {
+            tp = sum(y_pred)
+            single_version_stats[run_key] = {
                 "n": n,
                 "tpr": (tp / n) if n else None,
                 "tpr_display": (f"{100.0 * tp / n:.1f}% (n={n})" if n else None),
                 "metric_group": "single_version_poison",
+                "grouping": st["grouping"],
                 "note": "Excluded from RQ1/RQ3 update-discrimination metrics",
             }
 
-    # Paired m2_sum vs m2_lambda comparison on update pairs
+    # Explicit aggregate across seeds (same system + model_config_hash only).
+    aggregate_stats: Dict[str, Dict[str, Any]] = {}
+    by_system_all: Dict[str, List[Dict[str, Any]]] = {}
+    for (sys_name, mch), pooled in by_system_mch.items():
+        update_rows, sv_rows = _partition_rows(pooled)
+        usable = [r for r in update_rows if not r.get("error")]
+        seeds = sorted({int(r.get("seed") or 0) for r in pooled})
+        agg_key = f"{sys_name}|aggregate_seeds={seeds}|mch={mch[:12]}"
+        st = compute_method2_stats(usable, seed=config.seed)
+        st["grouping"] = {
+            "system": sys_name,
+            "seeds": seeds,
+            "model_config_hash": mch,
+            "level": "aggregate_across_seeds",
+            "note": (
+                "Explicit aggregate across seeds for the same "
+                "(system, model_config_hash); not a silent pool."
+            ),
+        }
+        st["n_error"] = sum(1 for r in update_rows if r.get("error"))
+        st["n_raw_update"] = len(update_rows)
+        st["n_excluded_single_version"] = len(sv_rows)
+        if sys_name in calibration:
+            st["calibration_status"] = calibration[sys_name].get(
+                "calibration_status", "n/a"
+            )
+        aggregate_stats[agg_key] = st
+        # Prefer current-run seed+hash for arm-level table / Holm
+        if mch == mch_by_system.get(sys_name) or sys_name not in stats_by_arm:
+            stats_by_arm[sys_name] = st
+        by_system_all.setdefault(sys_name, []).extend(pooled)
+
+    # Layered reporting: real vs synthetic vs combined (update pairs only).
+    def _row_source(r: Dict[str, Any]) -> str:
+        return str(r.get("source") or (r.get("meta") or {}).get("source") or "").lower()
+
+    layer_stats: Dict[str, Dict[str, Any]] = {}
+    for arm, arm_rows in by_system_all.items():
+        update_rows, _ = _partition_rows(arm_rows)
+        usable = [r for r in update_rows if not r.get("error")]
+        layers = {
+            "real": [r for r in usable if _row_source(r) == "real"],
+            "synthetic": [r for r in usable if _row_source(r) != "real"],
+            "combined": list(usable),
+        }
+        for layer, subset in layers.items():
+            if not subset and layer != "combined":
+                continue
+            key = f"{arm}|{layer}"
+            st = compute_method2_stats(subset, seed=config.seed)
+            if arm in calibration:
+                st["calibration_status"] = calibration[arm].get(
+                    "calibration_status", "n/a"
+                )
+            st["layer"] = layer
+            layer_stats[key] = st
+
+    # Paired A/B (raw McNemar; Holm applied jointly below)
     ab_comparison = None
-    if "m2_sum" in by_system and "m2_lambda" in by_system:
-        sum_u, _ = _partition_rows(by_system["m2_sum"])
-        lam_u, _ = _partition_rows(by_system["m2_lambda"])
+    if "m2_sum" in by_system_all and "m2_lambda" in by_system_all:
+        sum_u, _ = _partition_rows(by_system_all["m2_sum"])
+        lam_u, _ = _partition_rows(by_system_all["m2_lambda"])
         ab_comparison = paired_system_comparison(
             sum_u, lam_u, name_a="m2_sum", name_b="m2_lambda", seed=config.seed
+        )
+
+    # F3: Holm across the full documented hypothesis family
+    baseline_for_holm: Dict[str, List[Dict[str, Any]]] = {}
+    for arm, arm_rows in by_system_all.items():
+        if arm in ("m2_sum", "m2_lambda"):
+            continue
+        if _is_m2_system(arm):
+            continue  # ablations are not the declared baseline family
+        u, _ = _partition_rows(arm_rows)
+        baseline_for_holm[arm] = [r for r in u if not r.get("error")]
+    holm_family = None
+    if "m2_sum" in by_system_all or "m2_lambda" in by_system_all:
+        sum_u, _ = _partition_rows(by_system_all.get("m2_sum") or [])
+        lam_u, _ = _partition_rows(by_system_all.get("m2_lambda") or [])
+        holm_family = build_holm_family(
+            m2_sum_rows=[r for r in sum_u if not r.get("error")],
+            m2_lambda_rows=[r for r in lam_u if not r.get("error")],
+            baseline_rows=baseline_for_holm,
         )
 
     summary = {
@@ -741,9 +940,17 @@ def run_evaluation(
         "n_rows_deduped": len(rows),
         "calibration": calibration,
         "thresholds": {k: v.to_dict() for k, v in thresholds_by_system.items()},
+        "thresholds_by_artifact_type": {
+            sys_name: {at: thr.to_dict() for at, thr in by_at.items()}
+            for sys_name, by_at in thresholds_by_system_type.items()
+        },
+        "stats_per_seed": per_run_stats,
+        "stats_aggregate_across_seeds": aggregate_stats,
         "stats": stats_by_arm,
+        "stats_by_layer": layer_stats,
         "single_version_tpr": single_version_stats,
         "m2_sum_vs_m2_lambda": ab_comparison,
+        "holm_family": holm_family,
         "table": thesis_table(stats_by_arm),
         "embedder_calls": getattr(embedder, "calls", None),
         "judge_calls": getattr(judge, "calls", None),

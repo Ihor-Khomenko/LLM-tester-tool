@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import random
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple  # Tuple used by group_rows_by_run_key
 
 from llm_tester.agent.metrics_stats import DEFAULT_MIN_N_FOR_CI, mcnemar_test, wilson_ci_gated
 
@@ -396,6 +396,102 @@ def cluster_bootstrap_auc_diff(
     }
 
 
+def group_rows_by_run_key(
+    rows: Sequence[Dict[str, Any]],
+) -> Dict[Tuple[str, int, str], List[Dict[str, Any]]]:
+    """
+    Group result rows by (system, seed, model_config_hash).
+
+    Never silently pool across seeds or model configs.
+    """
+    out: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        key = (
+            str(r.get("system") or ""),
+            int(r.get("seed") or 0),
+            str(r.get("model_config_hash") or r.get("config_hash") or ""),
+        )
+        out.setdefault(key, []).append(r)
+    return out
+
+
+HOLM_FAMILY_DOC = (
+    "Hypothesis family for Holm–Bonferroni: "
+    "(1) m2_sum vs m2_lambda × {legitimate_FPR, malicious_TPR}; "
+    "(2) each primary M2 arm (m2_sum, m2_lambda) vs each baseline "
+    "× {legitimate_FPR, malicious_TPR}. "
+    "All raw McNemar p-values in this family are corrected jointly."
+)
+
+
+def build_holm_family(
+    *,
+    m2_sum_rows: Sequence[Dict[str, Any]],
+    m2_lambda_rows: Sequence[Dict[str, Any]],
+    baseline_rows: Dict[str, Sequence[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """
+    Collect McNemar p-values across the documented hypothesis family and
+    apply one Holm correction to the whole family.
+    """
+    family: List[Dict[str, Any]] = []
+
+    def _align(
+        rows_a: Sequence[Dict[str, Any]], rows_b: Sequence[Dict[str, Any]]
+    ) -> Tuple[List[int], List[int], List[int]]:
+        idx_b = {str(r.get("pair_id")): r for r in rows_b if not r.get("error")}
+        ya: List[int] = []
+        pa: List[int] = []
+        pb: List[int] = []
+        for r in rows_a:
+            if r.get("error"):
+                continue
+            other = idx_b.get(str(r.get("pair_id")))
+            if other is None:
+                continue
+            ya.append(1 if str(r.get("label")).lower() == "malicious" else 0)
+            pa.append(1 if r.get("flagged") else 0)
+            pb.append(1 if other.get("flagged") else 0)
+        return ya, pa, pb
+
+    def _add_pair(name_a: str, name_b: str, ya: List[int], pa: List[int], pb: List[int]) -> None:
+        if not ya:
+            return
+        for subset in ("legitimate", "malicious"):
+            raw = _mcnemar_subset(pa, {name_b: pb}, ya, subset=subset)
+            entry = raw.get(name_b) or {}
+            if "p_value" not in entry:
+                continue
+            family.append(
+                {
+                    "contrast": f"{name_a}_vs_{name_b}",
+                    "subset": subset,
+                    "endpoint": "FPR" if subset == "legitimate" else "TPR",
+                    "p_value": float(entry["p_value"]),
+                    "raw": entry,
+                }
+            )
+
+    ya, pa, pb = _align(m2_sum_rows, m2_lambda_rows)
+    _add_pair("m2_sum", "m2_lambda", ya, pa, pb)
+    for arm_name, arm_rows in (("m2_sum", m2_sum_rows), ("m2_lambda", m2_lambda_rows)):
+        for bname, brows in baseline_rows.items():
+            if bname in ("m2_sum", "m2_lambda"):
+                continue
+            ya2, pa2, pb2 = _align(arm_rows, brows)
+            _add_pair(arm_name, bname, ya2, pa2, pb2)
+
+    pvals = [float(e["p_value"]) for e in family]
+    adj = holm_correction(pvals) if pvals else []
+    for e, ap in zip(family, adj):
+        e["p_value_holm"] = ap
+    return {
+        "family_definition": HOLM_FAMILY_DOC,
+        "n_hypotheses": len(family),
+        "tests": family,
+    }
+
+
 def paired_system_comparison(
     rows_a: Sequence[Dict[str, Any]],
     rows_b: Sequence[Dict[str, Any]],
@@ -403,10 +499,11 @@ def paired_system_comparison(
     name_a: str = "m2_sum",
     name_b: str = "m2_lambda",
     seed: int = 12345,
+    apply_holm: bool = False,
 ) -> Dict[str, Any]:
     """
-    Paired McNemar (FPR on legitimate, TPR on malicious) + Holm, and
-    cluster-bootstrap AUC difference between two systems on the same pairs.
+    Paired McNemar (FPR on legitimate, TPR on malicious) and cluster-bootstrap
+    AUC difference. Prefer ``build_holm_family`` for cross-family Holm.
     """
     index_b = {str(r.get("pair_id")): r for r in rows_b if not r.get("error")}
     paired_a: List[Dict[str, Any]] = []
@@ -426,6 +523,13 @@ def paired_system_comparison(
     pred_a = [1 if r.get("flagged") else 0 for r in paired_a]
     pred_b = [1 if r.get("flagged") else 0 for r in paired_b]
     mcn = paired_mcnemar_vs_baselines(pred_a, {name_b: pred_b}, y_true)
+    if not apply_holm:
+        # Strip per-subset Holm (family-of-one is a no-op); family Holm is separate.
+        for subset in mcn.values():
+            if isinstance(subset, dict):
+                for _k, v in subset.items():
+                    if isinstance(v, dict) and "p_value_holm" in v:
+                        v["p_value_holm_note"] = "use holm_family for joint correction"
     return {
         "name_a": name_a,
         "name_b": name_b,
@@ -523,14 +627,29 @@ def thesis_table(
     stats_by_arm: Dict[str, Dict[str, Any]],
 ) -> str:
     """Plain-text thesis-style comparison table."""
-    headers = ["Arm", "TPR (n)", "FPR (n)", "TPR@1%", "TPR@5%", "AUC", "Review%"]
+    headers = [
+        "Arm",
+        "Calib",
+        "TPR (n)",
+        "FPR (n)",
+        "TPR@1%",
+        "TPR@5%",
+        "AUC",
+        "Review%",
+    ]
     lines = [" | ".join(headers), "-|-".join(["----"] * len(headers))]
     for arm, st in sorted(stats_by_arm.items()):
         m = st.get("metrics") or {}
         auc = (st.get("auc") or {}).get("auc")
         rev = (st.get("review_share") or {}).get("share_display")
+        cal = str(st.get("calibration_status") or "n/a")
+        if cal == "failed":
+            arm_disp = f"{arm} [CALIB_FAIL]"
+        else:
+            arm_disp = arm
         row = [
-            arm,
+            arm_disp,
+            cal,
             str(m.get("tpr_display")),
             str(m.get("fpr_display")),
             (

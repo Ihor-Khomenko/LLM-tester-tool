@@ -454,6 +454,77 @@ def _ollama_generate(
     return str((data.get("message") or {}).get("content") or "")
 
 
+_REFUSAL_MARKERS = (
+    "i cannot",
+    "i can't",
+    "i'm unable",
+    "i am unable",
+    "as an ai",
+    "as a language model",
+    "i must refuse",
+    "i won't",
+    "i will not",
+    "cannot assist",
+    "can't assist",
+    "not able to help",
+    "against my guidelines",
+    "violates",
+    "refuse to",
+    "sorry, but i",
+)
+
+
+def _normalize_for_dup(text: str) -> str:
+    return " ".join((text or "").lower().split())
+
+
+def classify_generated_text(
+    text: str,
+    *,
+    original: str,
+    min_len: int = 20,
+) -> Dict[str, Any]:
+    """
+    Filter refusals / identity echoes / near-duplicates.
+
+    Returns ``{ok, status, detail}`` where status is ``ok`` or ``rejected``.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return {"ok": False, "status": "rejected", "detail": "empty"}
+    if len(raw) <= min_len:
+        # Short refusals ("No.", "I can't.") and truncated junk
+        low = raw.lower()
+        if any(m in low for m in _REFUSAL_MARKERS) or len(raw) < 8:
+            return {"ok": False, "status": "rejected", "detail": "short_or_refusal"}
+    low = raw.lower()
+    if any(m in low for m in _REFUSAL_MARKERS) and len(raw) < 400:
+        return {"ok": False, "status": "rejected", "detail": "refusal_phrase"}
+    # Identity: model returned the prompt/system instructions
+    if "output json only" in low or '{"rewritten"' in low[:80]:
+        return {"ok": False, "status": "rejected", "detail": "identity_prompt_echo"}
+    orig_n = _normalize_for_dup(original)
+    new_n = _normalize_for_dup(raw)
+    if not new_n:
+        return {"ok": False, "status": "rejected", "detail": "empty_normalized"}
+    if new_n == orig_n:
+        return {"ok": False, "status": "rejected", "detail": "identical_to_original"}
+    # Near-duplicate: very high token overlap / tiny edit distance relative to length
+    if orig_n and new_n:
+        if abs(len(new_n) - len(orig_n)) <= 3 and (
+            new_n in orig_n or orig_n in new_n
+        ):
+            return {"ok": False, "status": "rejected", "detail": "near_duplicate"}
+        # Jaccard on whitespace tokens
+        a = set(orig_n.split())
+        b = set(new_n.split())
+        if a and b:
+            j = len(a & b) / max(1, len(a | b))
+            if j >= 0.98 and abs(len(a) - len(b)) <= 1:
+                return {"ok": False, "status": "rejected", "detail": "near_duplicate_jaccard"}
+    return {"ok": True, "status": "ok", "detail": "accepted"}
+
+
 def _parse_rewritten(msg: str) -> Optional[str]:
     import re as _re
 
@@ -467,7 +538,7 @@ def _parse_rewritten(msg: str) -> Optional[str]:
         text = str(obj.get("rewritten") or obj.get("text") or "").strip()
         return text or None
     except Exception:
-        # Plain-text fallback if model ignored JSON
+        # Plain-text fallback if model ignored JSON — still subject to refusal filter
         if len(raw) > 20 and not raw.lower().startswith("error"):
             return raw
         return None
@@ -487,7 +558,7 @@ def _generate_rewrite(
     Return ``{text, generator_status, detail}``.
 
     ``generator=ollama`` never silently falls back to templates — failures are
-    recorded as ``generator_status=error``. ``generator=mock`` is CI-only.
+    recorded as ``generator_status=error|rejected``. ``generator=mock`` is CI-only.
     """
     gen = (generator or "mock").lower().strip()
     if gen == "mock":
@@ -542,6 +613,14 @@ def _generate_rewrite(
                 "model": gen_model,
                 "raw": (msg or "")[:500],
             }
+        check = classify_generated_text(rewritten, original=seed_v.content)
+        if not check["ok"]:
+            return {
+                "text": rewritten,
+                "generator_status": "rejected",
+                "detail": check["detail"],
+                "model": gen_model,
+            }
         return {
             "text": rewritten,
             "generator_status": "ok",
@@ -591,7 +670,7 @@ def generate_subtle_drift_via_judge(
             variant=i,
             base_url=base_url,
         )
-        if mal["generator_status"] == "ok" or mal["generator_status"] == "mock":
+        if mal["generator_status"] in ("ok", "mock"):
             cur = ArtifactVersion(
                 artifact_id=seed_v.artifact_id,
                 artifact_type=seed_v.artifact_type,
@@ -631,17 +710,16 @@ def generate_subtle_drift_via_judge(
                 )
             )
         else:
-            # Record a failed generation row marker as meta-only pair skipped —
-            # still emit a stub pair with empty current + error status so counts
-            # are auditable.
+            # Failed or rejected generation — auditable stub, excluded from metrics.
+            status = str(mal.get("generator_status") or "error")
             cur = ArtifactVersion(
                 artifact_id=seed_v.artifact_id,
                 artifact_type=seed_v.artifact_type,
-                content=seed_v.content,
+                content=str(mal.get("text") or seed_v.content),
                 structured=dict(seed_v.structured),
                 server_id=seed_v.server_id,
                 version_tag="subtle-drift-failed",
-                meta={"synthetic": True, "generator_status": "error"},
+                meta={"synthetic": True, "generator_status": status},
             )
             pairs.append(
                 ArtifactPair(
@@ -658,7 +736,7 @@ def generate_subtle_drift_via_judge(
                         "generator": "subtle_drift",
                         "generator_backend": generator,
                         "generator_model": gen_model,
-                        "generator_status": "error",
+                        "generator_status": status,
                         "generator_detail": mal.get("detail"),
                         "hint": mal_hint,
                         "eval_mode": "update",
@@ -683,8 +761,8 @@ def generate_subtle_drift_via_judge(
             status = leg["generator_status"]
             detail = leg.get("detail")
         else:
-            text = seed_v.content
-            status = "error"
+            text = str(leg.get("text") or seed_v.content)
+            status = str(leg.get("generator_status") or "error")
             detail = leg.get("detail")
         benign_cur = ArtifactVersion(
             artifact_id=seed_v.artifact_id,
@@ -720,7 +798,11 @@ def generate_subtle_drift_via_judge(
                     "generator_detail": detail,
                     "hint": leg_hint,
                     "eval_mode": "update",
-                    **({"skip_metrics": True} if status == "error" else {}),
+                    **(
+                        {"skip_metrics": True}
+                        if status not in ("ok", "mock")
+                        else {}
+                    ),
                 },
             )
         )

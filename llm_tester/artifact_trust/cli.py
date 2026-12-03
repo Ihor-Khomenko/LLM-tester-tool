@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Optional, Sequence
 
-from llm_tester.artifact_trust.a5_trust import DEFAULT_LAMBDA_GRID
+from llm_tester.artifact_trust.a5_trust import DEFAULT_ALLOW_GRID, DEFAULT_LAMBDA_GRID
 from llm_tester.artifact_trust.datasets.availability import format_availability
 from llm_tester.artifact_trust.datasets.builders import build_all_datasets, load_pairs_jsonl
 from llm_tester.artifact_trust.datasets.collector import DEFAULT_REPOS_CONFIG
@@ -110,7 +111,12 @@ def build_parser() -> argparse.ArgumentParser:
     bd.add_argument(
         "--gen-model",
         default=os.environ.get("ARTIFACT_TRUST_GEN_MODEL", "qwen2.5:7b"),
-        help="Ollama model for subtle-drift generation",
+        help="Ollama model for subtle-drift generation (prefer different from --judge-model)",
+    )
+    bd.add_argument(
+        "--judge-model",
+        default=os.environ.get("ARTIFACT_TRUST_JUDGE_MODEL", DEFAULT_JUDGE_MODEL),
+        help="Judge model name used only to warn when equal to --gen-model",
     )
     bd.add_argument("--subtle-n", type=int, default=None, help="Number of subtle-drift seeds")
 
@@ -149,6 +155,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=",".join(str(x) for x in DEFAULT_LAMBDA_GRID),
         help="Pre-declared λ grid for m2_lambda (comma-separated)",
     )
+    run.add_argument(
+        "--allow-grid",
+        default=",".join(str(x) for x in DEFAULT_ALLOW_GRID),
+        help="Shared allow-threshold grid for λ selection AND calibration",
+    )
 
     pilot = sub.add_parser("pilot", help="Time ~20 artifacts (mock or Ollama)")
     pilot.add_argument("--dataset", type=Path, default=None)
@@ -179,6 +190,14 @@ def cmd_build_datasets(args: argparse.Namespace) -> int:
     repo_ids = None
     if getattr(args, "repo_ids", None):
         repo_ids = [s.strip() for s in str(args.repo_ids).split(",") if s.strip()]
+    gen_model = str(getattr(args, "gen_model", "qwen2.5:7b"))
+    judge_model = str(getattr(args, "judge_model", DEFAULT_JUDGE_MODEL))
+    if gen_model == judge_model:
+        warnings.warn(
+            f"--gen-model and --judge-model are equal ({gen_model!r}); "
+            "prefer distinct models so generator refusals are not scored by the same model",
+            UserWarning,
+        )
     manifest = build_all_datasets(
         args.out_dir,
         seed=args.seed,
@@ -189,7 +208,7 @@ def cmd_build_datasets(args: argparse.Namespace) -> int:
         repos_config=getattr(args, "repos_config", None),
         repo_ids=repo_ids,
         generator=str(getattr(args, "generator", "mock")),
-        gen_model=str(getattr(args, "gen_model", "qwen2.5:7b")),
+        gen_model=gen_model,
         subtle_n=getattr(args, "subtle_n", None),
     )
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -228,6 +247,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         for x in str(args.lambda_grid).split(",")
         if x.strip()
     ) or DEFAULT_LAMBDA_GRID
+    allow_grid = tuple(
+        float(x.strip())
+        for x in str(getattr(args, "allow_grid", "")).split(",")
+        if x.strip()
+    ) or DEFAULT_ALLOW_GRID
 
     cfg = RunConfig(
         system=systems[0],
@@ -246,6 +270,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         trust_lambda=float(args.trust_lambda),
         use_anchors=not bool(args.no_anchors),
         lambda_grid=grid,
+        allow_grid=allow_grid,
     )
     summary = run_evaluation(
         pairs,

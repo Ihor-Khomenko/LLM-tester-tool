@@ -30,6 +30,21 @@
   config; subtle-drift `--generator ollama|mock` with `generator_status` (no
   silent fallback); configurable anchors + `no_anchors` ablation.
 
+### Fixed — Method 2 third review (PR #43 round 3)
+
+* Stats group by `(system, seed, model_config_hash)` with explicit per-seed and
+  across-seed aggregates (no silent pooling).
+* Joint λ + threshold selection on one shared `allow_grid`; failed calibration
+  marked in tables/figures; calibrate per artifact type.
+* Holm family = A/B × {FPR,TPR} plus each M2 arm vs each baseline × {FPR,TPR};
+  documented in run metadata.
+* Generator refusal/identity/near-dup filters → `generator_status=rejected`;
+  warn when `--gen-model` equals `--judge-model`.
+* Collector: `registerTool` 2-arg + Python `Tool()`; no whole-file description
+  concat; repo-relative path filter; commit-mode first-parent walk; 40–60 pinned
+  repos; single-version benign negatives; real MCP in both splits; real/synthetic
+  layers.
+
 ### Added — Opt-in A/B arm `oberih_s3biz` (S3 business-lookup soften)
 
 * **Problem:** default Оберіг soft S3 (lite scale 0.55) plus mild S2 taint on

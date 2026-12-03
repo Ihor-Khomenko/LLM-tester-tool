@@ -39,14 +39,17 @@ def generate_method2_figures(
 
     apply_thesis_style()
 
-    # Bar: TPR / FPR per arm
+    # Bar: TPR / FPR per arm (mark failed calibration)
     arms = sorted(stats_by_arm.keys())
+    labels = []
     tprs = []
     fprs = []
     for a in arms:
         m = stats_by_arm[a].get("metrics") or {}
         tprs.append(float(m.get("tpr") or 0.0))
         fprs.append(float(m.get("fpr") or 0.0))
+        cal = str(stats_by_arm[a].get("calibration_status") or "")
+        labels.append(f"{a} [CALIB_FAIL]" if cal == "failed" else a)
 
     fig, ax = plt.subplots(figsize=(6.2, 3.2))
     x = list(range(len(arms)))
@@ -70,7 +73,7 @@ def generate_method2_figures(
         label="FPR",
     )
     ax.set_xticks(x)
-    ax.set_xticklabels(arms, rotation=30, ha="right", fontsize=8)
+    ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
     ax.set_ylabel("Rate")
     ax.set_ylim(0, 1.05)
     ax.legend(frameon=False)

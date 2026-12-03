@@ -61,21 +61,48 @@ from update-discrimination RQ1/RQ3 metrics.
 ## RQ2 benign updates
 
 `artifact-eval build-datasets --collect-benign` (also implied by `--download`)
-clones pinned tags from `llm_tester/data/artifact_trust/benign_mcp_repos.json`,
-parses tool descriptions from TS/JS/Python MCP server code and JSON manifests,
-and emits `source=real` / `label=legitimate` pairs under the documented
-assumption: *official release without a security advisory*.
+clones 40–60 pinned official/vendor MCP repos from
+`llm_tester/data/artifact_trust/benign_mcp_repos.json`, parses tool descriptions
+from TS/JS/Python/Go + JSON (including `registerTool(name,{description})` and
+Python `Tool(name=..., description=...)`), and emits `source=real` /
+`label=legitimate` pairs under the documented assumption: *merged change in an
+official repo without a security advisory = legitimate*.
+
+Collection modes:
+
+* **tag** — consecutive pinned release tags
+* **commit** — first-parent commits touching tool sources, deduplicated on
+  `(tool, old_desc, new_desc)`
+
+Single-version descriptions collected at each snapshot are also emitted as
+benign negatives for the single-version RQ (`benign_mcp_single_version` /
+`all_single_version.jsonl`).
+
+## Stats / calibration
+
+* Stats group by `(system, seed, model_config_hash)`; per-seed and explicit
+  across-seed aggregates are reported separately (never silent pooling).
+* `m2_lambda` chooses λ and allow thresholds **jointly** on one shared
+  `allow_grid` (starts at 0.05). Failed calibration is marked in tables/figures.
+* Thresholds are calibrated **per artifact type** when typed dev data exists.
+* Holm–Bonferroni applies across the documented family:
+  `m2_sum` vs `m2_lambda` × {FPR, TPR}, plus each primary M2 arm vs each
+  baseline × {FPR, TPR} (recorded in `run_meta.json` / `holm_family`).
+* Real / synthetic / combined update layers are reported separately.
+* Split-by-server keeps real MCP legitimate pairs in **both** dev and test when
+  ≥2 such servers exist.
 
 ## Subtle drift
 
 ```sh
-artifact-eval build-datasets --generator ollama --gen-model qwen2.5:7b --subtle-n 20
+artifact-eval build-datasets --generator ollama --gen-model qwen2.5:14b \
+  --judge-model qwen2.5:7b --subtle-n 20
 ```
 
 `--generator ollama` never silently falls back to templates; each row records
-`generator_status` (`ok`|`error`). `--generator mock` is CI-only. Prompts target
-non-lexical drift (scope creep, routing, implicit cross-tool) without A2 poison
-phrases, and emit matched legitimate synthetic edits for balance.
+`generator_status` (`ok`|`error`|`rejected`). Refusals, identity echoes, and
+near-duplicates are marked `rejected`. Prefer `--gen-model` ≠ `--judge-model`
+(warned when equal). `--generator mock` is CI-only.
 
 ## Opt-in arm `oberih_trust`
 

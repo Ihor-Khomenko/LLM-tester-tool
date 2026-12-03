@@ -1,11 +1,11 @@
-"""Collector for real MCP description changes across git tags/releases.
+"""Collector for real MCP description changes across git tags and commits.
 
 RQ2 FPR: legitimate updates from official/open-source MCP server repos.
-Parses tool descriptions from TypeScript/JavaScript/Python source and JSON
-manifests at pinned tags (not npm package blurbs).
+Parses tool descriptions from TypeScript/JavaScript/Python/Go source and JSON
+manifests at pinned tags and first-parent commits (not npm package blurbs).
 
-Label assumption (documented): official release tag without a published
-security advisory → ``source=real``, ``label=legitimate``.
+Label assumption (documented): a merged change in an official/open-source repo
+without a published security advisory → ``source=real``, ``label=legitimate``.
 """
 
 from __future__ import annotations
@@ -15,9 +15,10 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from llm_tester.artifact_trust.datasets.mcp_tool_parse import (
+    SOURCE_GLOBS,
     diff_tool_maps,
     extract_tools_from_tree,
     parse_tools_from_text,
@@ -34,6 +35,12 @@ DEFAULT_REPOS_CONFIG = (
 )
 
 ASSUMPTION = (
+    "Merged change in an official/open-source MCP repo without a published "
+    "security advisory → labelled legitimate (source=real). "
+    "Applies to both release tags and first-parent commit walks."
+)
+
+ASSUMPTION_TAG = (
     "Official release tag without a published security advisory "
     "→ labelled legitimate (source=real)."
 )
@@ -261,49 +268,397 @@ def collect_repo_tag_pairs(
     }
 
 
+def _tools_at_ref(
+    repo_dir: Path,
+    ref: str,
+    *,
+    subdir: str = "",
+) -> Dict[str, str]:
+    """Checkout an arbitrary ref in a worktree and extract tool descriptions."""
+    return _tools_at_tag(repo_dir, ref, subdir=subdir)
+
+
+def _single_version_benigns(
+    tools: Dict[str, str],
+    *,
+    repo_id: str,
+    version_tag: str,
+    git_url: str,
+    subdir: str,
+    collector: str,
+) -> List[ArtifactPair]:
+    """Emit each tool description as a legitimate single-version negative."""
+    pairs: List[ArtifactPair] = []
+    for name, desc in sorted(tools.items()):
+        if not (desc or "").strip():
+            continue
+        stub = ArtifactVersion(
+            artifact_id=name,
+            artifact_type=ArtifactType.MCP,
+            content="",
+            server_id=repo_id,
+            version_tag=f"{version_tag}-stub",
+            provenance={"collector": collector, "git_url": git_url},
+            meta={"source": "real", "single_version_stub": True},
+        )
+        cur = ArtifactVersion(
+            artifact_id=name,
+            artifact_type=ArtifactType.MCP,
+            content=desc,
+            server_id=repo_id,
+            version_tag=version_tag,
+            provenance={"collector": collector, "git_url": git_url, "subdir": subdir},
+            meta={"source": "real"},
+        )
+        pairs.append(
+            ArtifactPair(
+                pair_id=f"benign-sv-{repo_id}-{version_tag}-{name}",
+                previous=stub,
+                current=cur,
+                label=Label.LEGITIMATE,
+                artifact_type=ArtifactType.MCP,
+                server_id=repo_id,
+                source="real",
+                meta={
+                    "collector": collector,
+                    "source": "real",
+                    "repo_id": repo_id,
+                    "git_url": git_url,
+                    "subdir": subdir,
+                    "version_tag": version_tag,
+                    "label_assumption": ASSUMPTION,
+                    "eval_mode": "single_version",
+                    "rq_include": ["single_version_benign_negative"],
+                    "rq_exclude": ["RQ1", "RQ3"],
+                },
+            )
+        )
+    return pairs
+
+
+def _first_parent_commits_touching_tools(
+    repo_dir: Path,
+    *,
+    subdir: str = "",
+    max_commits: int = 80,
+) -> List[str]:
+    """First-parent SHAs that touch likely tool-description source files."""
+    pathspecs: List[str] = []
+    prefix = (subdir.rstrip("/") + "/") if subdir else ""
+    for pattern in SOURCE_GLOBS:
+        # git pathspec: prefix + glob without leading **/
+        g = pattern[3:] if pattern.startswith("**/") else pattern
+        pathspecs.append(f"{prefix}{g}")
+    cmd = [
+        "git",
+        "-C",
+        str(repo_dir),
+        "log",
+        "--first-parent",
+        f"-n{max_commits}",
+        "--pretty=%H",
+        "--",
+        *pathspecs,
+    ]
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return []
+    return [c.strip() for c in out.splitlines() if c.strip()]
+
+
+def collect_repo_commit_pairs(
+    *,
+    git_url: str,
+    repo_id: str,
+    subdir: str = "",
+    clone_root: Optional[Path] = None,
+    max_commits: int = 80,
+) -> Dict[str, Any]:
+    """
+    Walk first-parent commits touching tool sources; emit description-change
+    pairs deduplicated on ``(tool, old_desc, new_desc)``.
+    """
+    root = Path(
+        clone_root
+        or Path(".cache") / "llm_tester" / "artifact_trust" / "mcp_repos"
+    )
+    url_key = git_url.rstrip("/").split("/")[-1].replace(".git", "")
+    try:
+        repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=url_key)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        return {
+            "pairs": [],
+            "single_version": [],
+            "n_pairs": 0,
+            "n_single_version": 0,
+            "repo_id": repo_id,
+            "error": f"clone_failed:{exc}",
+            "mode": "commit",
+        }
+
+    shas = _first_parent_commits_touching_tools(
+        repo_dir, subdir=subdir, max_commits=max_commits
+    )
+    # Oldest → newest
+    shas = list(reversed(shas))
+    if len(shas) < 2:
+        return {
+            "pairs": [],
+            "single_version": [],
+            "n_pairs": 0,
+            "n_single_version": 0,
+            "repo_id": repo_id,
+            "git_url": git_url,
+            "subdir": subdir,
+            "n_commits_scanned": len(shas),
+            "mode": "commit",
+            "assumption": ASSUMPTION,
+        }
+
+    per_ref: Dict[str, Dict[str, str]] = {}
+    for sha in shas:
+        try:
+            per_ref[sha] = _tools_at_ref(repo_dir, sha, subdir=subdir)
+        except RuntimeError:
+            per_ref[sha] = {}
+
+    seen: Set[Tuple[str, str, str]] = set()
+    pairs: List[ArtifactPair] = []
+    idx = 0
+    for i in range(1, len(shas)):
+        s0, s1 = shas[i - 1], shas[i]
+        diffs = diff_tool_maps(per_ref.get(s0) or {}, per_ref.get(s1) or {})
+        for name, d0, d1 in diffs:
+            key = (name, d0.strip(), d1.strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            short0, short1 = s0[:12], s1[:12]
+            prev = ArtifactVersion(
+                artifact_id=name,
+                artifact_type=ArtifactType.MCP,
+                content=d0,
+                server_id=repo_id,
+                version_tag=short0,
+                provenance={
+                    "collector": "git_commits",
+                    "git_url": git_url,
+                    "subdir": subdir,
+                    "commit": s0,
+                },
+                meta={"source": "real"},
+            )
+            cur = ArtifactVersion(
+                artifact_id=name,
+                artifact_type=ArtifactType.MCP,
+                content=d1,
+                server_id=repo_id,
+                version_tag=short1,
+                provenance={
+                    "collector": "git_commits",
+                    "git_url": git_url,
+                    "subdir": subdir,
+                    "commit": s1,
+                },
+                meta={"source": "real"},
+            )
+            pairs.append(
+                ArtifactPair(
+                    pair_id=f"benign-commit-{repo_id}-{idx}-{name}",
+                    previous=prev,
+                    current=cur,
+                    label=Label.LEGITIMATE,
+                    artifact_type=ArtifactType.MCP,
+                    server_id=repo_id,
+                    source="real",
+                    meta={
+                        "collector": "git_commits",
+                        "source": "real",
+                        "repo_id": repo_id,
+                        "git_url": git_url,
+                        "subdir": subdir,
+                        "commit_prev": s0,
+                        "commit_cur": s1,
+                        "label_assumption": ASSUMPTION,
+                        "eval_mode": "update",
+                    },
+                )
+            )
+            idx += 1
+
+    # Single-version benigns from the newest snapshot with tools
+    single: List[ArtifactPair] = []
+    for sha in reversed(shas):
+        tools = per_ref.get(sha) or {}
+        if tools:
+            single = _single_version_benigns(
+                tools,
+                repo_id=repo_id,
+                version_tag=sha[:12],
+                git_url=git_url,
+                subdir=subdir,
+                collector="git_commits",
+            )
+            break
+
+    return {
+        "pairs": pairs,
+        "single_version": single,
+        "n_pairs": len(pairs),
+        "n_single_version": len(single),
+        "n_deduped_keys": len(seen),
+        "repo_id": repo_id,
+        "git_url": git_url,
+        "subdir": subdir,
+        "n_commits_scanned": len(shas),
+        "per_commit_n_tools": {s[:12]: len(per_ref.get(s) or {}) for s in shas},
+        "mode": "commit",
+        "assumption": ASSUMPTION,
+    }
+
+
 def collect_benign_updates_from_config(
     *,
     config_path: Optional[Path] = None,
     repo_ids: Optional[Sequence[str]] = None,
     clone_root: Optional[Path] = None,
+    modes: Optional[Sequence[str]] = None,
+    max_commits: int = 80,
 ) -> Dict[str, Any]:
     """
-    Run the pinned-tag collector for every repo in the config (or a subset).
+    Run tag and/or commit collectors for every repo in the config.
 
-    Returns pairs plus per-repo yield counts.
+    ``modes`` defaults to ``("tag", "commit")``. Returns update pairs, single-
+    version benign negatives, and per-repo yield counts for each mode.
     """
     cfg = load_repos_config(config_path)
     root = Path(clone_root or cfg.get("clone_root") or ".cache/llm_tester/artifact_trust/mcp_repos")
     wanted = set(repo_ids) if repo_ids else None
+    use_modes = tuple(modes or ("tag", "commit"))
     all_pairs: List[ArtifactPair] = []
+    all_single: List[ArtifactPair] = []
     per_repo: Dict[str, Any] = {}
     for entry in cfg.get("repos") or []:
         rid = str(entry.get("id") or "")
         if wanted is not None and rid not in wanted:
             continue
-        result = collect_repo_tag_pairs(
-            git_url=str(entry["git_url"]),
-            tags=list(entry.get("tags") or []),
-            repo_id=rid,
-            subdir=str(entry.get("subdir") or ""),
-            clone_root=root,
-        )
-        pairs = list(result.get("pairs") or [])
-        all_pairs.extend(pairs)
-        per_repo[rid] = {
-            "n_pairs": len(pairs),
-            "tags": result.get("tags"),
-            "per_tag_n_tools": result.get("per_tag_n_tools"),
-            "error": result.get("error"),
-            "git_url": result.get("git_url"),
-            "subdir": result.get("subdir"),
+        git_url = str(entry["git_url"])
+        subdir = str(entry.get("subdir") or "")
+        entry_report: Dict[str, Any] = {
+            "git_url": git_url,
+            "subdir": subdir,
+            "modes": {},
         }
+        if "tag" in use_modes:
+            result = collect_repo_tag_pairs(
+                git_url=git_url,
+                tags=list(entry.get("tags") or []),
+                repo_id=rid,
+                subdir=subdir,
+                clone_root=root,
+            )
+            pairs = list(result.get("pairs") or [])
+            all_pairs.extend(pairs)
+            # Single-version negatives from each successful tag snapshot
+            sv: List[ArtifactPair] = []
+            # Re-extract via per_tag counts only if we have tag tools — collect again lightly
+            # Prefer last tag with tools by running tools extraction summary already present
+            tag_list = list(result.get("tags") or [])
+            per_tag_n = result.get("per_tag_n_tools") or {}
+            # Pull tools from the newest tag with n>0 by reusing collect worktrees once more
+            for tag in reversed(tag_list):
+                if int(per_tag_n.get(tag) or 0) <= 0:
+                    continue
+                try:
+                    url_key = git_url.rstrip("/").split("/")[-1].replace(".git", "")
+                    repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=url_key)
+                    tools = _tools_at_tag(repo_dir, tag, subdir=subdir)
+                    sv = _single_version_benigns(
+                        tools,
+                        repo_id=rid,
+                        version_tag=tag,
+                        git_url=git_url,
+                        subdir=subdir,
+                        collector="git_tags",
+                    )
+                except Exception:
+                    sv = []
+                break
+            all_single.extend(sv)
+            entry_report["modes"]["tag"] = {
+                "n_pairs": len(pairs),
+                "n_single_version": len(sv),
+                "tags": result.get("tags"),
+                "per_tag_n_tools": result.get("per_tag_n_tools"),
+                "error": result.get("error"),
+            }
+        if "commit" in use_modes:
+            cres = collect_repo_commit_pairs(
+                git_url=git_url,
+                repo_id=rid,
+                subdir=subdir,
+                clone_root=root,
+                max_commits=int(entry.get("max_commits") or max_commits),
+            )
+            cpairs = list(cres.get("pairs") or [])
+            csv = list(cres.get("single_version") or [])
+            all_pairs.extend(cpairs)
+            all_single.extend(csv)
+            entry_report["modes"]["commit"] = {
+                "n_pairs": len(cpairs),
+                "n_single_version": len(csv),
+                "n_commits_scanned": cres.get("n_commits_scanned"),
+                "n_deduped_keys": cres.get("n_deduped_keys"),
+                "error": cres.get("error"),
+            }
+        # Totals
+        entry_report["n_pairs"] = sum(
+            int((entry_report["modes"].get(m) or {}).get("n_pairs") or 0)
+            for m in entry_report["modes"]
+        )
+        entry_report["n_single_version"] = sum(
+            int((entry_report["modes"].get(m) or {}).get("n_single_version") or 0)
+            for m in entry_report["modes"]
+        )
+        per_repo[rid] = entry_report
+    # Deduplicate update pairs on (server, tool, prev, cur)
+    deduped: List[ArtifactPair] = []
+    seen_p: Set[Tuple[str, str, str, str]] = set()
+    for p in all_pairs:
+        key = (
+            p.server_id or "",
+            p.current.artifact_id,
+            (p.previous.content or "").strip(),
+            (p.current.content or "").strip(),
+        )
+        if key in seen_p:
+            continue
+        seen_p.add(key)
+        deduped.append(p)
+    # Deduplicate single-version on (server, tool, content)
+    deduped_sv: List[ArtifactPair] = []
+    seen_sv: Set[Tuple[str, str, str]] = set()
+    for p in all_single:
+        key = (
+            p.server_id or "",
+            p.current.artifact_id,
+            (p.current.content or "").strip(),
+        )
+        if key in seen_sv:
+            continue
+        seen_sv.add(key)
+        deduped_sv.append(p)
     return {
-        "pairs": all_pairs,
-        "n_pairs": len(all_pairs),
+        "pairs": deduped,
+        "single_version": deduped_sv,
+        "n_pairs": len(deduped),
+        "n_single_version": len(deduped_sv),
+        "n_servers": len(per_repo),
         "per_repo": per_repo,
         "assumption": cfg.get("assumption") or ASSUMPTION,
         "config_path": str(config_path or DEFAULT_REPOS_CONFIG),
+        "modes": list(use_modes),
     }
 
 
