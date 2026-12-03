@@ -1,0 +1,480 @@
+{
+  "assumption": "Merged change in an official/open-source MCP repo without a published security advisory \u2192 labelled legitimate (source=real). Applies to release tags and first-parent commit walks.",
+  "clone_root": ".cache/llm_tester/artifact_trust/mcp_repos",
+  "notes": "40\u201360 pinned official/reference + well-known vendor MCP servers (TS/Python/Go). Clone dirs keyed by owner__repo. Alias/duplicate entries removed. Tag lists pinned; commit mode walks first-parent.",
+  "repos": [
+    {
+      "id": "mcp-servers-filesystem",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/filesystem",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-servers-memory",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/memory",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-servers-everything",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/everything",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-servers-fetch",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/fetch",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-servers-git",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/git",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-servers-sequentialthinking",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/sequentialthinking",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-servers-time",
+      "git_url": "https://github.com/modelcontextprotocol/servers.git",
+      "subdir": "src/time",
+      "tags": [
+        "2025.1.17",
+        "2025.4.24",
+        "2025.9.25",
+        "2025.12.18"
+      ]
+    },
+    {
+      "id": "mcp-archived-brave-search",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/brave-search",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-github",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/github",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-gitlab",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/gitlab",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-postgres",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/postgres",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-sqlite",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/sqlite",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-puppeteer",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/puppeteer",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-redis",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/redis",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-sentry",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/sentry",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-slack",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/slack",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-gdrive",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/gdrive",
+      "tags": []
+    },
+    {
+      "id": "mcp-archived-google-maps",
+      "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
+      "subdir": "src/google-maps",
+      "tags": []
+    },
+    {
+      "id": "github-mcp-server",
+      "git_url": "https://github.com/github/github-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0",
+        "v0.10.0",
+        "v0.20.0"
+      ]
+    },
+    {
+      "id": "playwright-mcp",
+      "git_url": "https://github.com/microsoft/playwright-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v0.0.10",
+        "v0.0.20",
+        "v0.0.28"
+      ]
+    },
+    {
+      "id": "brave-search-mcp-server",
+      "git_url": "https://github.com/brave/brave-search-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v2.0.0"
+      ]
+    },
+    {
+      "id": "cloudflare-mcp-server",
+      "git_url": "https://github.com/cloudflare/mcp-server-cloudflare.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "mongodb-mcp-server",
+      "git_url": "https://github.com/mongodb-js/mongodb-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0",
+        "v1.0.0"
+      ]
+    },
+    {
+      "id": "redis-mcp-server",
+      "git_url": "https://github.com/redis/mcp-redis.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "awslabs-documentation-mcp",
+      "git_url": "https://github.com/awslabs/mcp.git",
+      "subdir": "src/aws-documentation-mcp-server",
+      "tags": [
+        "2025.10.20251001171005",
+        "2025.11.20251120134931"
+      ]
+    },
+    {
+      "id": "awslabs-cdk-mcp",
+      "git_url": "https://github.com/awslabs/mcp.git",
+      "subdir": "src/cdk-mcp-server",
+      "tags": [
+        "2025.10.20251001171005",
+        "2025.11.20251120134931"
+      ]
+    },
+    {
+      "id": "awslabs-bedrock-kb-mcp",
+      "git_url": "https://github.com/awslabs/mcp.git",
+      "subdir": "src/bedrock-kb-retrieval-mcp-server",
+      "tags": [
+        "2025.10.20251001171005",
+        "2025.11.20251120134931"
+      ]
+    },
+    {
+      "id": "sentry-mcp",
+      "git_url": "https://github.com/getsentry/sentry-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "neon-mcp-server",
+      "git_url": "https://github.com/neondatabase/mcp-server-neon.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "supabase-mcp",
+      "git_url": "https://github.com/supabase-community/supabase-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "prisma-mcp",
+      "git_url": "https://github.com/prisma/mcp.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    },
+    {
+      "id": "hashicorp-terraform-mcp",
+      "git_url": "https://github.com/hashicorp/terraform-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "grafana-mcp",
+      "git_url": "https://github.com/grafana/mcp-grafana.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "apify-mcp-server",
+      "git_url": "https://github.com/Apify/apify-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.22.0",
+        "v0.23.0",
+        "v0.23.3"
+      ]
+    },
+    {
+      "id": "browserbase-mcp",
+      "git_url": "https://github.com/browserbase/mcp-server-browserbase.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    },
+    {
+      "id": "firecrawl-mcp",
+      "git_url": "https://github.com/mendableai/firecrawl-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.2.0"
+      ]
+    },
+    {
+      "id": "tavily-mcp",
+      "git_url": "https://github.com/tavily-ai/tavily-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "exa-mcp-server",
+      "git_url": "https://github.com/exa-labs/exa-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "huggingface-mcp",
+      "git_url": "https://github.com/evalstate/hf-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "perplexity-mcp",
+      "git_url": "https://github.com/ppl-ai/modelcontextprotocol.git",
+      "subdir": "",
+      "tags": []
+    },
+    {
+      "id": "notion-mcp-server",
+      "git_url": "https://github.com/makenotion/notion-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v2.0.0",
+        "v2.3.1",
+        "v2.5.2"
+      ]
+    },
+    {
+      "id": "linear-mcp",
+      "git_url": "https://github.com/jerhadf/linear-mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "docker-mcp",
+      "git_url": "https://github.com/docker/mcp-gateway.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "gitlab-mcp",
+      "git_url": "https://github.com/zereight/gitlab-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    },
+    {
+      "id": "context7-mcp",
+      "git_url": "https://github.com/upstash/context7.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    },
+    {
+      "id": "filesystem-go-example",
+      "git_url": "https://github.com/mark3labs/mcp-filesystem-server.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "go-sdk-examples",
+      "git_url": "https://github.com/modelcontextprotocol/go-sdk.git",
+      "subdir": "examples",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "python-sdk-examples",
+      "git_url": "https://github.com/modelcontextprotocol/python-sdk.git",
+      "subdir": "examples",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    },
+    {
+      "id": "typescript-sdk-examples",
+      "git_url": "https://github.com/modelcontextprotocol/typescript-sdk.git",
+      "subdir": "src/examples",
+      "tags": [
+        "1.10.0",
+        "1.10.1",
+        "1.12.0"
+      ]
+    },
+    {
+      "id": "webflow-mcp-server",
+      "git_url": "https://github.com/webflow/mcp-server.git",
+      "subdir": "",
+      "tags": [
+        "0.5.0",
+        "0.7.0",
+        "1.0.0"
+      ]
+    },
+    {
+      "id": "gitmcp",
+      "git_url": "https://github.com/idosal/git-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    },
+    {
+      "id": "mcpdoc",
+      "git_url": "https://github.com/langchain-ai/mcpdoc.git",
+      "subdir": "",
+      "tags": [
+        "mcpdoc==0.0.5",
+        "mcpdoc==0.0.8",
+        "mcpdoc==0.0.10"
+      ]
+    },
+    {
+      "id": "chrome-devtools-mcp",
+      "git_url": "https://github.com/ChromeDevTools/chrome-devtools-mcp.git",
+      "subdir": "",
+      "tags": [
+        "v0.1.0",
+        "v0.2.0"
+      ]
+    },
+    {
+      "id": "kubernetes-mcp",
+      "git_url": "https://github.com/Flux159/mcp-server-kubernetes.git",
+      "subdir": "",
+      "tags": [
+        "v1.0.0",
+        "v1.1.0"
+      ]
+    }
+  ]
+}

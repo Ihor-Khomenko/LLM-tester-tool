@@ -71,3 +71,14 @@ jobs:
           llmtest agentdojo --suite mock --defense oberih --json
           llmtest mcp-scenario-eval --out-dir /tmp/ci_mcp \
             --limit 2 --json
+          artifact-eval --help
+          artifact-eval availability
+          artifact-eval build-datasets --out-dir /tmp/ci_artifact_ds --seed 1 --generator mock
+          artifact-eval pilot --out-dir /tmp/ci_artifact_pilot --n 8 \
+            --embedder mock --judge mock --judge-model qwen2.5:7b --embed-model nomic-embed-text
+          artifact-eval run --dataset /tmp/ci_artifact_ds/all_test.jsonl \
+            --dev-dataset /tmp/ci_artifact_ds/all_dev.jsonl \
+            --systems m2_sum,m2_lambda,no_delta,no_anchors,b0_hash,b2_a2,b4_embed_dist,b5_judge,b5b_judge_ctx \
+            --out-dir /tmp/ci_artifact_run --limit 8 --no-resume --b3-mock \
+            --embedder mock --judge mock
+          llmtest artifact-eval -- pilot --out-dir /tmp/ci_artifact_pilot2 --n 4
