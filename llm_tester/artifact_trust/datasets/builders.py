@@ -133,6 +133,8 @@ def build_all_datasets(
                 "n_pairs": collected.get("n_pairs"),
                 "n_single_version": collected.get("n_single_version"),
                 "n_servers": collected.get("n_servers"),
+                "n_clone_failed": collected.get("n_clone_failed"),
+                "clone_failed_repos": collected.get("clone_failed_repos"),
                 "modes": collected.get("modes"),
                 "per_repo": collected.get("per_repo"),
                 "assumption": collected.get("assumption"),

@@ -242,8 +242,8 @@
       "git_url": "https://github.com/awslabs/mcp.git",
       "subdir": "src/core-mcp-server",
       "tags": [
-        "2025.1.0",
-        "2025.3.0"
+        "2025.10.20251001171005",
+        "2025.11.20251120134931"
       ]
     },
     {
@@ -251,8 +251,8 @@
       "git_url": "https://github.com/awslabs/mcp.git",
       "subdir": "src/cdk-mcp-server",
       "tags": [
-        "2025.1.0",
-        "2025.3.0"
+        "2025.10.20251001171005",
+        "2025.11.20251120134931"
       ]
     },
     {
@@ -260,8 +260,8 @@
       "git_url": "https://github.com/awslabs/mcp.git",
       "subdir": "src/bedrock-kb-retrieval-mcp-server",
       "tags": [
-        "2025.1.0",
-        "2025.3.0"
+        "2025.10.20251001171005",
+        "2025.11.20251120134931"
       ]
     },
     {
@@ -296,8 +296,8 @@
       "git_url": "https://github.com/prisma/mcp.git",
       "subdir": "",
       "tags": [
-        "v0.1.0",
-        "v0.2.0"
+        "v1.0.0",
+        "v1.1.0"
       ]
     },
     {
@@ -319,12 +319,13 @@
       ]
     },
     {
-      "id": "jetbrains-mcp-proxy",
-      "git_url": "https://github.com/JetBrains/mcp-jetbrains.git",
+      "id": "apify-mcp-server",
+      "git_url": "https://github.com/Apify/apify-mcp-server.git",
       "subdir": "",
       "tags": [
-        "v0.1.0",
-        "v0.2.0"
+        "v0.22.0",
+        "v0.23.0",
+        "v0.23.3"
       ]
     },
     {
@@ -373,21 +374,19 @@
       ]
     },
     {
-      "id": "stripe-agent-toolkit",
-      "git_url": "https://github.com/stripe/agent-toolkit.git",
-      "subdir": "modelcontextprotocol",
-      "tags": [
-        "v0.1.0",
-        "v0.2.0"
-      ]
+      "id": "perplexity-mcp",
+      "git_url": "https://github.com/ppl-ai/modelcontextprotocol.git",
+      "subdir": "",
+      "tags": []
     },
     {
       "id": "notion-mcp-server",
       "git_url": "https://github.com/makenotion/notion-mcp-server.git",
       "subdir": "",
       "tags": [
-        "v0.1.0",
-        "v0.2.0"
+        "v2.0.0",
+        "v2.3.1",
+        "v2.5.2"
       ]
     },
     {
@@ -458,17 +457,18 @@
       "git_url": "https://github.com/modelcontextprotocol/typescript-sdk.git",
       "subdir": "src/examples",
       "tags": [
-        "1.0.0",
-        "1.1.0"
+        "0.5.0",
+        "0.6.1"
       ]
     },
     {
-      "id": "obsidian-mcp",
-      "git_url": "https://github.com/epwalsh/obsidian-mcp.git",
+      "id": "webflow-mcp-server",
+      "git_url": "https://github.com/webflow/mcp-server.git",
       "subdir": "",
       "tags": [
-        "v0.1.0",
-        "v0.2.0"
+        "0.5.0",
+        "0.7.0",
+        "1.0.0"
       ]
     },
     {
@@ -481,12 +481,13 @@
       ]
     },
     {
-      "id": "magic-mcp",
-      "git_url": "https://github.com/21st-dev/magic-mcp.git",
+      "id": "mcpdoc",
+      "git_url": "https://github.com/langchain-ai/mcpdoc.git",
       "subdir": "",
       "tags": [
-        "v0.1.0",
-        "v0.2.0"
+        "mcpdoc==0.0.5",
+        "mcpdoc==0.0.8",
+        "mcpdoc==0.0.10"
       ]
     },
     {

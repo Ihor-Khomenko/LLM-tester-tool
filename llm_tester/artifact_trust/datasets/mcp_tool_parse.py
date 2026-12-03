@@ -158,6 +158,11 @@ _HELPER_NAMES = {
     "format_results",
     "formatFAQResults",
     "formatWebResults",
+    "from_env",
+    "setup_logging",
+    "is_role_set",
+    "call_import_server",
+    "import_aws_knowledge_server",
 }
 _HELPER_PREFIXES = (
     "extract_",
@@ -166,6 +171,8 @@ _HELPER_PREFIXES = (
     "validate_",
     "build_",
     "make_",
+    "cache_",
+    "clear_",
     "_",
 )
 
@@ -196,9 +203,27 @@ def _is_helper_name(name: str) -> bool:
         return True
     if " " in n or "\t" in n:
         return True  # resources / prompts often use Title Case phrases
-    if n.startswith(("extract_", "format_", "parse_", "validate_", "build_", "make_")):
+    if n.startswith(
+        (
+            "extract_",
+            "format_",
+            "parse_",
+            "validate_",
+            "build_",
+            "make_",
+            "cache_",
+            "clear_",
+        )
+    ):
         return True
     if n.startswith("_"):
+        return True
+    # Client/config helpers often look like tools via docstrings
+    if n.endswith(("_client", "_config", "_logger")) or n.startswith(
+        ("get_oauth_", "get_ccg_", "get_jwt_")
+    ):
+        return True
+    if n.startswith("get_") and n.endswith("_client"):
         return True
     if "prompt" in n.lower() and "tool" not in n.lower():
         return True

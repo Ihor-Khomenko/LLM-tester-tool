@@ -109,6 +109,14 @@ def test_helpers_and_linear_prompt_garbage_excluded():
         ''',
         path_hint="src/fetch/server.py",
     )
+    assert "get_bedrock_agent_client" not in parse_tools_from_text(
+        '''
+        def get_bedrock_agent_client():
+            """Create a bedrock agent client."""
+            pass
+        ''',
+        path_hint="server.py",
+    )
     linearish = '''
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [
