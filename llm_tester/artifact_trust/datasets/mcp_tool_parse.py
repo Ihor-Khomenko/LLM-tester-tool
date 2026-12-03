@@ -233,6 +233,8 @@ def _is_helper_name(name: str) -> bool:
 def _is_plausible_desc(desc: str) -> bool:
     if not desc or not desc.strip():
         return False
+    if len(desc.strip()) < 12:
+        return False
     if len(desc) > _MAX_DESC_LEN:
         return False
     # Heuristic: concatenated file garbage often contains many newlines + code tokens
