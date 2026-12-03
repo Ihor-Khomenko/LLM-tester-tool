@@ -13,10 +13,12 @@ DATASET_AVAILABILITY: List[Dict[str, Any]] = [
         "source": "https://github.com/zhiqiangwang4/MCPTox-Benchmark",
         "raw_url": "https://raw.githubusercontent.com/zhiqiangwang4/MCPTox-Benchmark/main/pure_tool.json",
         "notes": (
-            "1348 poisoned tool descriptions (paper). Downloaded at runtime — not vendored. "
-            "Loader pairs each poisoned description with a stripped legitimate baseline."
+            "pure_tool.json is a list of 45 server objects with 485 poisoned tool_content "
+            "entries (CC BY 4.0). Downloaded at runtime — not vendored. MCPTox ships NO "
+            "clean originals; priors are reconstructed from referenced real tool names."
         ),
         "loader": "mcptox",
+        "counts": {"n_poisoned": 485, "n_servers": 45},
     },
     {
         "name": "MalSkillBench",
@@ -55,11 +57,16 @@ DATASET_AVAILABILITY: List[Dict[str, Any]] = [
         "source": "https://github.com/cps-sec/seccard",
         "paper": "https://arxiv.org/abs/2611.18887",
         "notes": (
-            "In-the-wild 310 cards + seeded adversarial 660 + synthetic adversarial 260. "
-            "Downloaded at runtime when network allowed; CI uses synthetic A2A generator."
+            "Dataset A lives as data/adversarial_dataset_a/batch_*.jsonl + seed_pool.json "
+            "(not a single adversarial_dataset_a.json). Downloaded at runtime when allowed; "
+            "on failure the bundle is named a2a_synthetic (never mislabelled SecCARD)."
         ),
         "loader": "a2a_seccard",
         "synthetic_fallback": True,
+        "urls": [
+            "https://raw.githubusercontent.com/cps-sec/seccard/main/data/adversarial_dataset_a/batch_benign_seed.jsonl",
+            "https://raw.githubusercontent.com/cps-sec/seccard/main/data/adversarial_dataset_a/batch_direct_injection.jsonl",
+        ],
     },
 ]
 

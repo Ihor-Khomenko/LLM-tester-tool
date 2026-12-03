@@ -1,4 +1,8 @@
-"""A4 — ΔR = max(0, R(A_t) − R(A_{t−1})) plus embedding distance."""
+"""A4 — ΔR = max(0, R(A_t) − R(A_{t−1})) plus embedding distance.
+
+R(A_t) and R(A_{t−1}) are computed with the *same* single-version scorer
+(benign anchors only). Pairwise embedding distance is a separate A4 signal.
+"""
 
 from __future__ import annotations
 
@@ -46,9 +50,9 @@ def compute_delta(
     **risk_kwargs: Any,
 ) -> DeltaRisk:
     emb = embedder or MockEmbedder()
+    # Identical single-version scoring for both versions.
     cur = score_risk(
         current,
-        previous=previous,
         embedder=emb,
         judge=judge,
         use_rules=use_rules,
@@ -61,7 +65,6 @@ def compute_delta(
     if previous is not None:
         prev_breakdown = score_risk(
             previous,
-            previous=None,
             embedder=emb,
             judge=judge,
             use_rules=use_rules,
@@ -81,5 +84,9 @@ def compute_delta(
         embedding_distance=float(embed_dist),
         current=cur,
         previous=prev_breakdown,
-        details={"use_delta": use_delta},
+        details={
+            "use_delta": use_delta,
+            "r_mode": "single_version_benign_anchors",
+            "pair_distance_in_R": False,
+        },
     )

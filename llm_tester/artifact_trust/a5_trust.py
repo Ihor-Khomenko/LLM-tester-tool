@@ -10,9 +10,11 @@ from llm_tester.artifact_trust.types import ArtifactDecision
 TrustFn = Callable[[float, float], float]
 
 TRUST_FUNCTIONS: Dict[str, TrustFn] = {
-    # Default dissertation form.
+    # Default: additive combine so ΔR is not dominated by R
+    # (note: literal max(R, ΔR) with ΔR=max(0,R_t−R_prev) equals R always).
+    "sum": lambda R, dR: 1.0 - min(1.0, R + dR),
+    # Dissertation-style max (kept as alternative / ablation target).
     "max": lambda R, dR: 1.0 - max(R, dR),
-    # Alternatives for ablation.
     "mean": lambda R, dR: 1.0 - (0.5 * R + 0.5 * dR),
     "product": lambda R, dR: (1.0 - R) * (1.0 - dR),
     "R_only": lambda R, dR: 1.0 - R,
@@ -20,8 +22,8 @@ TRUST_FUNCTIONS: Dict[str, TrustFn] = {
 }
 
 
-def trust_v(R: float, delta_R: float, *, fn: str = "max") -> float:
-    key = (fn or "max").strip()
+def trust_v(R: float, delta_R: float, *, fn: str = "sum") -> float:
+    key = (fn or "sum").strip()
     if key not in TRUST_FUNCTIONS:
         raise ValueError(
             f"Unknown trust function {fn!r}; choose from {sorted(TRUST_FUNCTIONS)}"
@@ -56,7 +58,7 @@ def decide(
     R: float,
     delta_R: float,
     *,
-    fn: str = "max",
+    fn: str = "sum",
     thresholds: Optional[Thresholds] = None,
 ) -> Tuple[float, ArtifactDecision]:
     thr = thresholds or Thresholds()

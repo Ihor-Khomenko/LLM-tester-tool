@@ -130,22 +130,24 @@ def build_baseline(
         kw = dict(oberih_kwargs or sentinel_kwargs or {})
         if llm_provider is not None and "llm_provider" not in kw:
             kw["llm_provider"] = llm_provider
-        guard = build_oberih(**kw)
-        if is_graded_defense(name):
-            guard.policy.response_mode = "graded"
-        from llm_tester.sentinel.branding import is_s3biz_defense
-
-        if is_s3biz_defense(name):
-            guard.policy.s3_biz_lookup = True
-        from llm_tester.sentinel.branding import is_trust_defense
+        from llm_tester.sentinel.branding import is_s3biz_defense, is_trust_defense
 
         if is_trust_defense(name):
             from llm_tester.artifact_trust.oberih_trust import build_oberih_trust
 
+            m2_cfg = kw.pop("method2_config", None)
+            base_pol = kw.get("policy")
             return build_oberih_trust(
-                base_policy=guard.policy,
+                base_policy=base_pol,
                 llm_provider=llm_provider,
+                method2_config=m2_cfg,
+                oberih_kwargs={k: v for k, v in kw.items() if k != "policy"},
             )
+        guard = build_oberih(**kw)
+        if is_graded_defense(name):
+            guard.policy.response_mode = "graded"
+        if is_s3biz_defense(name):
+            guard.policy.s3_biz_lookup = True
         return guard
     raise ValueError(
         f"Unknown baseline {name!r}. Choose from: {', '.join(BASELINE_NAMES)}"

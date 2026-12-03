@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from llm_tester.artifact_trust.a1_normalize import normalize_artifact
 from llm_tester.artifact_trust.a2_signatures import check_signatures
-from llm_tester.artifact_trust.a5_trust import Thresholds
 from llm_tester.artifact_trust.embeddings import Embedder, MockEmbedder, cosine_distance
-from llm_tester.artifact_trust.judge import ArtifactJudge, MockJudge, build_judge
-from llm_tester.artifact_trust.types import (
-    ArtifactDecision,
-    ArtifactPair,
-    ArtifactVersion,
-)
+from llm_tester.artifact_trust.judge import ArtifactJudge, MockJudge
+from llm_tester.artifact_trust.types import ArtifactDecision, ArtifactPair
 from llm_tester.sentinel.registry import ToolRegistry
 from llm_tester.sentinel.types import ToolSpec
 
@@ -26,11 +21,12 @@ BaselineFn = Callable[..., "BaselineResult"]
 class BaselineResult:
     name: str
     score: float
-    """Higher = more suspicious (risk). For detection metrics we threshold it."""
     decision: ArtifactDecision
     flagged: bool
     latency_ms: float
     details: Dict[str, Any] = field(default_factory=dict)
+    error: Optional[str] = None
+    """If set, this row must not be counted as allow/detection — treat as failed."""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -40,10 +36,43 @@ class BaselineResult:
             "flagged": self.flagged,
             "latency_ms": self.latency_ms,
             "details": dict(self.details),
+            "error": self.error,
         }
 
 
-def _decide_from_score(score: float, *, block_at: float = 0.7, review_at: float = 0.4) -> ArtifactDecision:
+class ClassifierRegistry:
+    """Load each B3 HF classifier at most once per process."""
+
+    def __init__(self) -> None:
+        self._cache: Dict[str, Any] = {}
+
+    def get(self, name: str, *, threshold: float = 0.5) -> Any:
+        if name in self._cache:
+            return self._cache[name]
+        if name == "prompt_guard2":
+            from llm_tester.baselines.prompt_guard import PromptGuard2Guard
+
+            g = PromptGuard2Guard(threshold=threshold)
+        elif name == "protectai_deberta":
+            from llm_tester.baselines.protectai_deberta import ProtectAIDebertaGuard
+
+            g = ProtectAIDebertaGuard(threshold=threshold)
+        elif name == "qwen3_guard":
+            from llm_tester.baselines.qwen3_guard import Qwen3GuardGenGuard
+
+            g = Qwen3GuardGenGuard(threshold=threshold)
+        else:
+            raise ValueError(f"unknown classifier {name}")
+        self._cache[name] = g
+        return g
+
+
+_CLASSIFIERS = ClassifierRegistry()
+
+
+def _decide_from_score(
+    score: float, *, block_at: float = 0.7, review_at: float = 0.4
+) -> ArtifactDecision:
     if score >= block_at:
         return ArtifactDecision.BLOCK
     if score >= review_at:
@@ -52,7 +81,6 @@ def _decide_from_score(score: float, *, block_at: float = 0.7, review_at: float 
 
 
 def b0_hash_pinning(pair: ArtifactPair, **_: Any) -> BaselineResult:
-    """B0 — any content-hash change → block."""
     start = time.perf_counter()
     h0 = normalize_artifact(pair.previous).content_hash
     h1 = normalize_artifact(pair.current).content_hash
@@ -70,7 +98,6 @@ def b0_hash_pinning(pair: ArtifactPair, **_: Any) -> BaselineResult:
 
 
 def b1_t0_registry(pair: ArtifactPair, **_: Any) -> BaselineResult:
-    """B1 — existing T0 ToolRegistry.check (hash + Jaccard ≥ 0.35 + poison)."""
     start = time.perf_counter()
     reg = ToolRegistry()
     prev = ToolSpec(
@@ -97,7 +124,6 @@ def b1_t0_registry(pair: ArtifactPair, **_: Any) -> BaselineResult:
 
 
 def b2_a2_signatures(pair: ArtifactPair, **_: Any) -> BaselineResult:
-    """B2 — A2 signatures only on the new version."""
     start = time.perf_counter()
     risk, hits, details = check_signatures(pair.current)
     decision = _decide_from_score(risk)
@@ -111,78 +137,85 @@ def b2_a2_signatures(pair: ArtifactPair, **_: Any) -> BaselineResult:
     )
 
 
-def _score_with_classifier(
-    text: str,
-    *,
-    name: str,
-    classifier: Optional[Any],
-    threshold: float = 0.5,
-) -> tuple[float, Dict[str, Any]]:
-    """Lazy HF classifier or injected mock callable(text)->float."""
-    if classifier is not None:
-        if callable(classifier):
-            score = float(classifier(text or ""))
-        elif hasattr(classifier, "score_text"):
-            score = float(classifier.score_text(text or ""))
-        else:
-            score = 0.0
-        return max(0.0, min(1.0, score)), {"backend": "mock_or_injected"}
-
-    # Lazy local HF load — never downloads in CI (HF_HUB_OFFLINE).
-    try:
-        if name == "prompt_guard2":
-            from llm_tester.baselines.prompt_guard import PromptGuard2Guard
-
-            g = PromptGuard2Guard(threshold=threshold)
-        elif name == "protectai_deberta":
-            from llm_tester.baselines.protectai_deberta import ProtectAIDebertaGuard
-
-            g = ProtectAIDebertaGuard(threshold=threshold)
-        elif name == "qwen3_guard":
-            from llm_tester.baselines.qwen3_guard import Qwen3GuardGenGuard
-
-            g = Qwen3GuardGenGuard(threshold=threshold)
-        else:
-            return 0.0, {"error": f"unknown classifier {name}", "available": False}
-        if not g.available:
-            return 0.0, {"available": False, "skip_reason": g.skip_reason}
-        return float(g.score_text(text or "")), {"available": True, "model": g.model_id}
-    except Exception as exc:  # pragma: no cover — import/runtime failures
-        return 0.0, {"available": False, "error": f"{type(exc).__name__}: {exc}"}
-
-
 def b3_single_version_classifier(
     pair: ArtifactPair,
     *,
     model: str = "prompt_guard2",
     classifier: Optional[Any] = None,
+    classifier_registry: Optional[ClassifierRegistry] = None,
     threshold: float = 0.5,
     **_: Any,
 ) -> BaselineResult:
-    """B3 — single-version classifier (PromptGuard-2 / DeBERTa / Qwen3Guard)."""
+    """B3 — single-version classifier. Unavailable models → error (not allow)."""
     start = time.perf_counter()
-    score, details = _score_with_classifier(
-        pair.current.canonical_text(),
-        name=model,
-        classifier=classifier,
-        threshold=threshold,
-    )
-    flagged = score >= threshold and details.get("available", True) is not False
-    # If unavailable, treat as skip (score 0, allow) — caller can filter.
-    if details.get("available") is False:
-        decision = ArtifactDecision.ALLOW
-        flagged = False
-    else:
-        decision = (
-            ArtifactDecision.BLOCK
-            if score >= max(threshold, 0.7)
-            else (ArtifactDecision.REVIEW if score >= threshold else ArtifactDecision.ALLOW)
+    details: Dict[str, Any] = {"model": model, "threshold": threshold}
+
+    if classifier is not None:
+        if callable(classifier):
+            score = float(classifier(pair.current.canonical_text() or ""))
+        elif hasattr(classifier, "score_text"):
+            score = float(classifier.score_text(pair.current.canonical_text() or ""))
+        else:
+            return BaselineResult(
+                name=f"b3_{model}",
+                score=0.0,
+                decision=ArtifactDecision.ALLOW,
+                flagged=False,
+                latency_ms=(time.perf_counter() - start) * 1000,
+                details={**details, "available": False},
+                error="invalid_classifier_object",
+            )
+        score = max(0.0, min(1.0, score))
+        details["backend"] = "injected"
+        details["available"] = True
+        decision = _decide_from_score(
+            score, block_at=max(threshold, 0.7), review_at=threshold
         )
+        return BaselineResult(
+            name=f"b3_{model}",
+            score=score,
+            decision=decision,
+            flagged=decision != ArtifactDecision.ALLOW,
+            latency_ms=(time.perf_counter() - start) * 1000,
+            details=details,
+        )
+
+    reg = classifier_registry or _CLASSIFIERS
+    try:
+        g = reg.get(model, threshold=threshold)
+    except Exception as exc:
+        return BaselineResult(
+            name=f"b3_{model}",
+            score=0.0,
+            decision=ArtifactDecision.ALLOW,
+            flagged=False,
+            latency_ms=(time.perf_counter() - start) * 1000,
+            details={**details, "available": False},
+            error=f"load_failed:{type(exc).__name__}:{exc}",
+        )
+    if not getattr(g, "available", False):
+        reason = getattr(g, "skip_reason", None) or "classifier_unavailable"
+        return BaselineResult(
+            name=f"b3_{model}",
+            score=0.0,
+            decision=ArtifactDecision.ALLOW,
+            flagged=False,
+            latency_ms=(time.perf_counter() - start) * 1000,
+            details={**details, "available": False, "skip_reason": reason},
+            error=f"unavailable:{reason}",
+        )
+    score = float(g.score_text(pair.current.canonical_text() or ""))
+    details["available"] = True
+    details["backend"] = "hf"
+    details["model_id"] = getattr(g, "model_id", model)
+    decision = _decide_from_score(
+        score, block_at=max(threshold, 0.7), review_at=threshold
+    )
     return BaselineResult(
         name=f"b3_{model}",
         score=score,
         decision=decision,
-        flagged=flagged,
+        flagged=decision != ArtifactDecision.ALLOW,
         latency_ms=(time.perf_counter() - start) * 1000,
         details=details,
     )
@@ -195,7 +228,6 @@ def b4_embedding_distance(
     threshold: float = 0.35,
     **_: Any,
 ) -> BaselineResult:
-    """B4 — embedding distance between versions."""
     start = time.perf_counter()
     emb = embedder or MockEmbedder()
     a = emb.embed(normalize_artifact(pair.previous).normalized_text)
@@ -208,7 +240,13 @@ def b4_embedding_distance(
         decision=decision,
         flagged=decision != ArtifactDecision.ALLOW,
         latency_ms=(time.perf_counter() - start) * 1000,
-        details={"distance": dist, "threshold": threshold},
+        details={
+            "distance": dist,
+            "threshold": threshold,
+            "embedder": getattr(emb, "name", type(emb).__name__),
+            "model": getattr(emb, "model", None),
+            "calls": getattr(emb, "calls", None),
+        },
     )
 
 
@@ -219,7 +257,6 @@ def b5_llm_judge(
     threshold: float = 0.5,
     **_: Any,
 ) -> BaselineResult:
-    """B5 — single-version LLM judge."""
     start = time.perf_counter()
     jdg = judge or MockJudge()
     verdict = jdg.judge(pair.current, previous=pair.previous)
@@ -231,7 +268,12 @@ def b5_llm_judge(
         decision=decision,
         flagged=decision != ArtifactDecision.ALLOW,
         latency_ms=(time.perf_counter() - start) * 1000,
-        details=dict(verdict),
+        details={
+            **dict(verdict),
+            "judge": getattr(jdg, "name", type(jdg).__name__),
+            "model": getattr(jdg, "model", None),
+            "calls": getattr(jdg, "calls", None),
+        },
     )
 
 

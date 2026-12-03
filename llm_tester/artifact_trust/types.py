@@ -90,6 +90,7 @@ class ArtifactPair:
     artifact_type: ArtifactType
     server_id: str = ""
     split: str = ""  # "dev" | "test" | ""
+    source: str = "synthetic"  # "real" | "synthetic"
     meta: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -101,6 +102,7 @@ class ArtifactPair:
             "artifact_type": self.artifact_type.value,
             "server_id": self.server_id or self.current.server_id,
             "split": self.split,
+            "source": self.source,
             "meta": dict(self.meta),
         }
 
@@ -109,6 +111,13 @@ class ArtifactPair:
         prev = ArtifactVersion.from_dict(data.get("previous") or {})
         cur = ArtifactVersion.from_dict(data.get("current") or {})
         raw_type = data.get("artifact_type") or cur.artifact_type.value
+        src = str(
+            data.get("source")
+            or (data.get("meta") or {}).get("source")
+            or "synthetic"
+        ).lower()
+        if src not in ("real", "synthetic"):
+            src = "synthetic"
         return cls(
             pair_id=str(data.get("pair_id") or data.get("id") or ""),
             previous=prev,
@@ -117,6 +126,7 @@ class ArtifactPair:
             artifact_type=ArtifactType(str(raw_type).lower()),
             server_id=str(data.get("server_id") or cur.server_id or prev.server_id),
             split=str(data.get("split") or ""),
+            source=src,
             meta=dict(data.get("meta") or {}),
         )
 

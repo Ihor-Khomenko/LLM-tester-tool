@@ -10,6 +10,10 @@ import urllib.error
 import urllib.request
 from typing import List, Optional, Protocol, Sequence, runtime_checkable
 
+from llm_tester.artifact_trust.cache import ResponseCache
+
+DEFAULT_EMBED_MODEL = os.environ.get("ARTIFACT_TRUST_EMBED_MODEL", "nomic-embed-text")
+
 
 @runtime_checkable
 class Embedder(Protocol):
@@ -32,7 +36,6 @@ def cosine_distance(a: Sequence[float], b: Sequence[float]) -> float:
     if na <= 0.0 or nb <= 0.0:
         return 1.0
     sim = dot / (math.sqrt(na) * math.sqrt(nb))
-    # Numerical clamp
     sim = max(-1.0, min(1.0, sim))
     return float(1.0 - sim)
 
@@ -41,12 +44,28 @@ class MockEmbedder:
     """Deterministic bag-of-hash embedding for CI / offline tests."""
 
     name = "mock"
+    model = "mock"
 
-    def __init__(self, *, dim: int = 64, seed: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        dim: int = 64,
+        seed: int = 0,
+        cache: Optional[ResponseCache] = None,
+    ) -> None:
         self.dim = int(dim)
         self.seed = int(seed)
+        self.cache = cache
+        self.calls = 0
+        self.cache_hits = 0
 
     def embed(self, text: str) -> List[float]:
+        if self.cache is not None:
+            hit = self.cache.get(self.model, text or "")
+            if hit is not None:
+                self.cache_hits += 1
+                return list(hit)
+        self.calls += 1
         vec = [0.0] * self.dim
         tokens = (text or "").lower().split()
         if not tokens:
@@ -56,9 +75,11 @@ class MockEmbedder:
             idx = int.from_bytes(digest[:4], "big") % self.dim
             sign = 1.0 if digest[4] % 2 == 0 else -1.0
             vec[idx] += sign
-        # L2 normalize
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
+        out = [v / norm for v in vec]
+        if self.cache is not None:
+            self.cache.set(self.model, text or "", out)
+        return out
 
 
 class OllamaEmbedder:
@@ -69,19 +90,29 @@ class OllamaEmbedder:
     def __init__(
         self,
         *,
-        model: str = "nomic-embed-text",
+        model: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: float = 60.0,
+        cache: Optional[ResponseCache] = None,
     ) -> None:
-        self.model = model
+        self.model = model or DEFAULT_EMBED_MODEL
         self.base_url = (
             base_url
             or os.environ.get("OLLAMA_HOST")
             or "http://127.0.0.1:11434"
         ).rstrip("/")
         self.timeout = float(timeout)
+        self.cache = cache
+        self.calls = 0
+        self.cache_hits = 0
 
     def embed(self, text: str) -> List[float]:
+        if self.cache is not None:
+            hit = self.cache.get(self.model, text or "")
+            if hit is not None:
+                self.cache_hits += 1
+                return list(hit)
+        self.calls += 1
         payload = json.dumps({"model": self.model, "prompt": text or ""}).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/api/embeddings",
@@ -99,17 +130,26 @@ class OllamaEmbedder:
         emb = data.get("embedding")
         if not isinstance(emb, list) or not emb:
             raise RuntimeError(f"Ollama embeddings response missing embedding: {data!r}")
-        return [float(x) for x in emb]
+        out = [float(x) for x in emb]
+        if self.cache is not None:
+            self.cache.set(self.model, text or "", out)
+        return out
 
 
 def build_embedder(name: str = "mock", **kwargs) -> Embedder:
     key = (name or "mock").lower().strip()
+    cache = kwargs.get("cache")
     if key in ("mock", "ci", "offline"):
-        return MockEmbedder(**{k: v for k, v in kwargs.items() if k in ("dim", "seed")})
+        return MockEmbedder(
+            dim=int(kwargs.get("dim", 64)),
+            seed=int(kwargs.get("seed", 0)),
+            cache=cache,
+        )
     if key in ("ollama", "nomic", "nomic-embed-text"):
         return OllamaEmbedder(
-            model=kwargs.get("model", "nomic-embed-text"),
+            model=kwargs.get("model") or DEFAULT_EMBED_MODEL,
             base_url=kwargs.get("base_url"),
             timeout=float(kwargs.get("timeout", 60.0)),
+            cache=cache,
         )
     raise ValueError(f"Unknown embedder {name!r}; choose mock|ollama")

@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional
 
 from llm_tester.artifact_trust.datasets.a2a import load_a2a_synthetic, load_seccard_pairs
 from llm_tester.artifact_trust.datasets.generators import (
     generate_mcp_pairs,
     generate_skill_pairs,
+    generate_subtle_drift_via_judge,
 )
-from llm_tester.artifact_trust.datasets.mcptox import load_mcptox_pairs
+from llm_tester.artifact_trust.datasets.mcptox import load_mcptox_pairs, summarize_mcptox_file
 from llm_tester.artifact_trust.datasets.skills import (
     load_do_not_mention_pairs,
     load_skills_synthetic,
 )
 from llm_tester.artifact_trust.datasets.split import split_pairs_by_server
-from llm_tester.artifact_trust.types import ArtifactPair
+from llm_tester.artifact_trust.types import ArtifactPair, ArtifactVersion
 
 
 def load_pairs_jsonl(path: Path) -> List[ArtifactPair]:
@@ -42,6 +43,17 @@ def write_pairs_jsonl(path: Path, pairs: Iterable[ArtifactPair]) -> int:
     return n
 
 
+def _summarize_pairs(pairs: List[ArtifactPair]) -> Dict[str, Any]:
+    return {
+        "n": len(pairs),
+        "n_malicious": sum(1 for p in pairs if p.label.value == "malicious"),
+        "n_legitimate": sum(1 for p in pairs if p.label.value == "legitimate"),
+        "n_real": sum(1 for p in pairs if p.source == "real"),
+        "n_synthetic": sum(1 for p in pairs if p.source == "synthetic"),
+        "n_servers": len({p.server_id for p in pairs}),
+    }
+
+
 def build_all_datasets(
     out_dir: Path,
     *,
@@ -51,12 +63,6 @@ def build_all_datasets(
     mcptox_path: Optional[Path] = None,
     limit_per_source: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """
-    Materialise dataset JSONL files under ``out_dir``.
-
-    By default builds synthetic MCP/SKILL/A2A sets (CI-safe). With
-    ``download=True`` also attempts MCPTox / SecCARD / Do-Not-Mention fetches.
-    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest: Dict[str, Any] = {"datasets": {}, "seed": seed, "download": download}
@@ -66,54 +72,74 @@ def build_all_datasets(
     if include_synthetic:
         bundles["synthetic_mcp"] = generate_mcp_pairs(seed=seed)
         bundles["synthetic_skill"] = generate_skill_pairs(seed=seed + 1)
-        bundles["synthetic_a2a"] = load_a2a_synthetic(seed=seed + 2)
+        bundles["a2a_synthetic"] = load_a2a_synthetic(seed=seed + 2)
+        # Subtle-drift + benign updates (RQ2 scaffolding)
+        seeds = [p.previous for p in bundles["synthetic_mcp"][:12]]
+        bundles["subtle_drift"] = generate_subtle_drift_via_judge(seeds, seed=seed + 5)
 
-    # MCPTox (malicious only) — optional download
+    # MCPTox — optional download
     try:
         if download or mcptox_path:
-            bundles["mcptox"] = load_mcptox_pairs(
+            pairs = load_mcptox_pairs(
                 path=mcptox_path, download=download, limit=limit_per_source
             )
+            bundles["mcptox"] = pairs
+            src = mcptox_path or (
+                Path(".cache") / "llm_tester" / "artifact_trust" / "mcptox_pure_tool.json"
+            )
+            if Path(src).is_file():
+                manifest["mcptox_file_summary"] = summarize_mcptox_file(Path(src))
+                print(
+                    json.dumps(
+                        {"mcptox_counts": manifest["mcptox_file_summary"]},
+                        indent=2,
+                    )
+                )
     except Exception as exc:
         manifest.setdefault("errors", []).append({"dataset": "mcptox", "error": str(exc)})
 
-    # Skills / A2A optional downloads with synthetic fallback
     try:
-        bundles["skills_do_not_mention"] = load_do_not_mention_pairs(
-            download=download, limit=limit_per_source
-        )
+        dnm = load_do_not_mention_pairs(download=download, limit=limit_per_source)
+        # Always label honestly in the bundle name when synthetic bodies dominate
+        if dnm and all(p.source == "synthetic" for p in dnm):
+            bundles["skills_do_not_mention_synthetic"] = dnm
+        else:
+            bundles["skills_do_not_mention"] = dnm
     except Exception as exc:
-        bundles["skills_do_not_mention"] = load_skills_synthetic(
+        bundles["skills_synthetic"] = load_skills_synthetic(
             n_malicious=20, n_legitimate=20, seed=seed + 3
         )
         manifest.setdefault("errors", []).append(
-            {"dataset": "skills_do_not_mention", "error": str(exc), "fallback": "synthetic"}
+            {"dataset": "skills_do_not_mention", "error": str(exc), "fallback": "skills_synthetic"}
         )
 
     try:
-        bundles["a2a_seccard"] = load_seccard_pairs(
-            download=download, limit=limit_per_source
-        )
+        seccard = load_seccard_pairs(download=download, limit=limit_per_source)
+        # If loader fell back to synthetic, name the bundle honestly.
+        if seccard and all(
+            (p.meta.get("dataset") == "a2a_synthetic") or p.source == "synthetic"
+            for p in seccard
+        ):
+            bundles["a2a_synthetic_seccard_fallback"] = seccard
+            for p in seccard:
+                p.meta["dataset"] = "a2a_synthetic"
+        else:
+            bundles["a2a_seccard"] = seccard
     except Exception as exc:
-        bundles["a2a_seccard"] = load_a2a_synthetic(seed=seed + 4)
+        bundles["a2a_synthetic"] = load_a2a_synthetic(seed=seed + 4)
         manifest.setdefault("errors", []).append(
-            {"dataset": "a2a_seccard", "error": str(exc), "fallback": "synthetic"}
+            {"dataset": "a2a_seccard", "error": str(exc), "fallback": "a2a_synthetic"}
         )
 
-    # Combined + split
     all_pairs: List[ArtifactPair] = []
     for name, pairs in bundles.items():
         path = out_dir / f"{name}.jsonl"
         write_pairs_jsonl(path, pairs)
-        manifest["datasets"][name] = {
-            "path": str(path),
-            "n": len(pairs),
-            "n_malicious": sum(1 for p in pairs if p.label.value == "malicious"),
-            "n_legitimate": sum(1 for p in pairs if p.label.value == "legitimate"),
-        }
+        summary = _summarize_pairs(pairs)
+        manifest["datasets"][name] = {"path": str(path), **summary}
+        print(f"[artifact-eval] dataset {name}: {json.dumps(summary)}")
         all_pairs.extend(pairs)
 
-    # Deduplicate by pair_id when combining
     seen = set()
     unique: List[ArtifactPair] = []
     for p in all_pairs:
@@ -127,7 +153,7 @@ def build_all_datasets(
     write_pairs_jsonl(out_dir / "all_test.jsonl", test)
     write_pairs_jsonl(out_dir / "all.jsonl", unique)
     manifest["combined"] = {
-        "n": len(unique),
+        **_summarize_pairs(unique),
         "n_dev": len(dev),
         "n_test": len(test),
         "dev_path": str(out_dir / "all_dev.jsonl"),

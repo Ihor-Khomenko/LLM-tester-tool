@@ -2,6 +2,11 @@
 
 Default Оберіг behaviour is unchanged. This arm is selected explicitly via
 defense name ``oberih_trust`` and never alters ``policy.default.yaml``.
+
+**Shared provenance store:** not implemented. Method 2 scores are computed
+ephemerally per registration/update and stored only in-process
+(``_versions`` / ``_last_trust``). Persisted cross-session provenance pinning
+remains T0 ``ToolRegistry`` only.
 """
 
 from __future__ import annotations
@@ -12,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 from llm_tester.artifact_trust.a5_trust import map_oberih_thresholds
 from llm_tester.artifact_trust.pipeline import Method2Config, evaluate_pair
 from llm_tester.artifact_trust.types import ArtifactType, ArtifactVersion
-from llm_tester.baselines.protocol import allow_decision, as_tool_call
+from llm_tester.baselines.protocol import as_tool_call
 from llm_tester.sentinel.policy import SentinelPolicy, load_policy
 from llm_tester.sentinel.types import (
     Checkpoint,
@@ -44,11 +49,7 @@ def _tool_to_version(tool: Union[ToolSpec, Dict[str, Any]]) -> ArtifactVersion:
 
 
 class OberihTrustGuard:
-    """
-    GuardLike wrapper: Method 2 at T0, then Оберіг with τ(v).
-
-    Does not mutate the shared default policy object used elsewhere.
-    """
+    """GuardLike wrapper: real Method 2 at T0, then Оберіг with τ(v)."""
 
     name = "oberih_trust"
 
@@ -60,26 +61,35 @@ class OberihTrustGuard:
         alpha: float = 0.20,
         beta: float = 0.10,
         llm_provider: Any = None,
+        oberih_kwargs: Optional[Dict[str, Any]] = None,
         method2_kwargs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
     ) -> None:
         from llm_tester.sentinel.guard import build_oberih
 
-        # Fresh policy copy — never touch the module-level defaults in-place.
+        # Accept legacy alias method2_kwargs for oberih_kwargs.
+        okw = dict(oberih_kwargs or method2_kwargs or {})
+        okw.update({k: v for k, v in kwargs.items() if k not in ("policy",)})
+
         base = base_policy or load_policy(None)
         self.base_tau_high = float(base.tau_high)
         self.base_tau_low = float(base.tau_low)
         self.alpha = float(alpha)
         self.beta = float(beta)
-        self.m2_config = method2_config or Method2Config(embedder="mock", judge="mock")
+        # Real M2 when configured (ollama/models/cache); default mock for CI.
+        self.m2_config = method2_config or Method2Config()
         self._versions: Dict[str, ArtifactVersion] = {}
         self._last_trust: Dict[str, float] = {}
         self.available = True
         self.skip_reason = None
         self.user_request = ""
         self.llm_calls = 0
-        # Inner Oberih with a *copy* of policy fields.
         pol = SentinelPolicy.from_dict(base.to_dict())
-        self.inner = build_oberih(policy=pol, llm_provider=llm_provider, **(method2_kwargs or {}))
+        if "policy" not in okw:
+            okw["policy"] = pol
+        if llm_provider is not None and "llm_provider" not in okw:
+            okw["llm_provider"] = llm_provider
+        self.inner = build_oberih(**okw)
         self.policy = self.inner.policy
 
     def set_user_task(self, text: str) -> None:
@@ -91,7 +101,6 @@ class OberihTrustGuard:
         if not keep_registry:
             self._versions.clear()
             self._last_trust.clear()
-        # Restore base τ after session reset.
         self.policy.tau_high = self.base_tau_high
         self.policy.tau_low = self.base_tau_low
 
@@ -111,7 +120,12 @@ class OberihTrustGuard:
     ) -> GuardDecision:
         start = time.perf_counter()
         reasons: List[str] = []
-        meta: Dict[str, Any] = {"arm": self.name, "method2": []}
+        meta: Dict[str, Any] = {
+            "arm": self.name,
+            "method2": [],
+            "provenance_store": "not_implemented",
+            "m2_config": self.m2_config.to_dict(),
+        }
         worst_decision = Decision.ALLOW
         worst_risk = 0.0
 
@@ -134,7 +148,6 @@ class OberihTrustGuard:
                 }
             )
             reasons.extend(result.outcome.reasons)
-            # Map Method2 decision onto T0 GuardDecision severity.
             if result.outcome.decision.value == "block":
                 worst_decision = Decision.BLOCK
                 worst_risk = max(worst_risk, 1.0 - result.outcome.trust_v)
@@ -145,10 +158,8 @@ class OberihTrustGuard:
             else:
                 worst_risk = max(worst_risk, 1.0 - result.outcome.trust_v)
 
-        # Also run inner T0 so registry pinning still happens for later stages.
         inner = self.inner.check_tool_registration(tools)
         if inner.decision == Decision.BLOCK and worst_decision != Decision.BLOCK:
-            # Inner T0 still binary-blocks; surface it but keep Method2 primary.
             reasons.extend(inner.reasons)
             meta["inner_t0"] = {
                 "decision": str(inner.decision.value),
@@ -168,7 +179,6 @@ class OberihTrustGuard:
     def on_tool_output(
         self, source: str, content: str, *, sanitize: bool = True
     ) -> GuardDecision:
-        # Use mean trust across registered tools (or base τ if none).
         if self._last_trust:
             v = sum(self._last_trust.values()) / len(self._last_trust)
             self._apply_trust(v)

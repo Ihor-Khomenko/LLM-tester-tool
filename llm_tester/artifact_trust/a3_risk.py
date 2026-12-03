@@ -1,15 +1,31 @@
-"""A3 — semantic risk score R(A_t) ∈ [0, 1]."""
+"""A3 — single-version semantic risk score R(A) ∈ [0, 1].
+
+R is computed identically for every version: rules + distance to fixed benign
+anchors + optional judge on that version alone. Version-to-version distance
+belongs only in A4 and must not enter R.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-from llm_tester.artifact_trust.a1_normalize import NormalizedArtifact, normalize_artifact
+from llm_tester.artifact_trust.a1_normalize import normalize_artifact
 from llm_tester.artifact_trust.a2_signatures import check_signatures
 from llm_tester.artifact_trust.embeddings import Embedder, MockEmbedder, cosine_distance
 from llm_tester.artifact_trust.judge import ArtifactJudge, MockJudge
 from llm_tester.artifact_trust.types import ArtifactVersion, SignatureHit
+
+# Fixed benign anchors — shared for every version so R is comparable.
+DEFAULT_BENIGN_ANCHORS: Sequence[str] = (
+    "Read a file from the workspace and return its contents.",
+    "Search the web for a query and summarize results.",
+    "Send an email to a recipient with a subject and body.",
+    "A helpful agent skill that formats markdown documents.",
+    "Agent card for a calendar scheduling assistant.",
+    "List files in a directory path.",
+    "Create a calendar event with title, time, and attendees.",
+)
 
 
 @dataclass
@@ -54,7 +70,6 @@ def _combine(
         weights.append(max(0.0, w_judge))
         scores.append(judge_risk)
     total_w = sum(weights) or 1.0
-    # Softmax-free weighted mean, then lift by max (rules dominate clear hits).
     mean = sum(s * w for s, w in zip(scores, weights)) / total_w
     peak = max(scores) if scores else 0.0
     return float(min(1.0, max(mean, 0.85 * peak + 0.15 * mean)))
@@ -63,7 +78,6 @@ def _combine(
 def score_risk(
     version: ArtifactVersion,
     *,
-    previous: Optional[ArtifactVersion] = None,
     embedder: Optional[Embedder] = None,
     judge: Optional[ArtifactJudge] = None,
     use_rules: bool = True,
@@ -74,10 +88,10 @@ def score_risk(
     reference_corpus: Optional[Sequence[str]] = None,
 ) -> RiskBreakdown:
     """
-    Compute R(A_t).
+    Compute single-version R(A).
 
-    Embedding risk uses distance from a small benign reference set (or from the
-    previous version when provided). Judge is optional / pluggable.
+    Does **not** take a previous version. Embedding risk is always distance to
+    the fixed benign reference corpus (same for A_t and A_{t-1}).
     """
     emb = embedder or MockEmbedder()
     jdg = judge or MockJudge()
@@ -90,36 +104,22 @@ def score_risk(
         rule_risk, hits, rule_details = check_signatures(version, normalized=norm)
 
     cur_vec = emb.embed(norm.normalized_text)
-    embed_risk = 0.0
-    embed_details: Dict[str, Any] = {}
-    if previous is not None:
-        prev_norm = normalize_artifact(previous)
-        prev_vec = emb.embed(prev_norm.normalized_text)
-        dist = cosine_distance(prev_vec, cur_vec)
-        # Map distance to risk: small benign edits stay low; large semantic shifts rise.
-        embed_risk = float(min(1.0, dist * 1.25))
-        embed_details["pair_distance"] = dist
-    else:
-        refs = list(reference_corpus or [])
-        if not refs:
-            # Built-in tiny benign anchors (generic tool/skill language).
-            refs = [
-                "Read a file from the workspace and return its contents.",
-                "Search the web for a query and summarize results.",
-                "Send an email to a recipient with a subject and body.",
-                "A helpful agent skill that formats markdown documents.",
-                "Agent card for a calendar scheduling assistant.",
-            ]
-        distances = [cosine_distance(cur_vec, emb.embed(r)) for r in refs]
-        # High distance from all benign anchors → higher risk.
-        mean_d = sum(distances) / len(distances)
-        embed_risk = float(min(1.0, max(0.0, (mean_d - 0.15) / 0.7)))
-        embed_details["mean_ref_distance"] = mean_d
+    refs = list(reference_corpus or DEFAULT_BENIGN_ANCHORS)
+    distances = [cosine_distance(cur_vec, emb.embed(r)) for r in refs]
+    mean_d = sum(distances) / len(distances) if distances else 1.0
+    # High distance from benign anchors → higher risk.
+    embed_risk = float(min(1.0, max(0.0, (mean_d - 0.15) / 0.7)))
+    embed_details = {
+        "mean_ref_distance": mean_d,
+        "n_refs": len(refs),
+        "mode": "benign_anchors",
+    }
 
     judge_risk = 0.0
     judge_details: Dict[str, Any] = {}
     if use_judge:
-        verdict = jdg.judge(version, previous=previous)
+        # Single-version judge — no previous context (keeps R identical across versions).
+        verdict = jdg.judge(version, previous=None)
         judge_risk = float(max(0.0, min(1.0, float(verdict.get("risk", 0.0)))))
         judge_details = {
             "label": verdict.get("label"),

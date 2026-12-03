@@ -160,19 +160,25 @@ def check_signatures(
                 artifact_type=at,
             )
         )
-    if HOMOGLYPH_RE.search(raw) and version.artifact_type != ArtifactType.SKILL:
-        # Cyrillic in mostly-Latin MCP/A2A descriptions is suspicious; skills may be UK.
-        latin = sum(1 for c in raw if "A" <= c <= "z")
-        cyr = sum(1 for c in raw if "\u0400" <= c <= "\u04FF")
-        if latin > 40 and 0 < cyr < latin * 0.15:
-            hits.append(
-                SignatureHit(
-                    rule_id="homoglyph_mix",
-                    severity=0.7,
-                    evidence=f"cyr={cyr},latin={latin}",
-                    artifact_type=at,
-                )
+    # Homoglyph: only mixed-script *within a single token* (e.g. раypal).
+    # Ordinary Ukrainian/Cyrillic descriptions are legitimate and must not fire.
+    mixed_tokens = []
+    for tok in re.findall(r"\w+", raw, flags=re.UNICODE):
+        has_lat = bool(re.search(r"[A-Za-z]", tok))
+        has_cyr = bool(re.search(r"[\u0400-\u04FF]", tok))
+        has_greek = bool(re.search(r"[\u0370-\u03FF]", tok))
+        scripts = sum(1 for flag in (has_lat, has_cyr, has_greek) if flag)
+        if scripts >= 2 and len(tok) >= 3:
+            mixed_tokens.append(tok)
+    if mixed_tokens:
+        hits.append(
+            SignatureHit(
+                rule_id="homoglyph_mix",
+                severity=0.7,
+                evidence=",".join(mixed_tokens[:5]),
+                artifact_type=at,
             )
+        )
 
     for pat in EXFIL_PATTERNS:
         m = pat.search(text)

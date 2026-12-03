@@ -12,6 +12,22 @@
 * Opt-in defense arm `oberih_trust` maps trust \(v\) into cascade τ; **default
   Оберіг policy (τ=0.7, weights, S2, S3) unchanged**. CI uses mocks only.
 
+### Fixed — Method 2 review blockers (PR #43)
+
+* Single-version \(R\) (benign anchors only); version distance stays in A4;
+  default trust \(v=1-\min(1,R+\Delta R)\) so `no_delta` ≠ full M2.
+* Real Ollama backends for B3–B5; B3 classifiers loaded once; unavailable =
+  error (not allow); `--b3-mock` for CI; `--judge-model` / `--embed-model`
+  (+ env) defaulting to `qwen2.5:7b` / `nomic-embed-text`.
+* MCPTox loader matches real nested `pure_tool.json` (485 poisoned / 45
+  servers; no clean originals → reconstructed priors); SecCARD / Do-Not-Mention
+  honesty + `source` field; resume idempotent on
+  `(pair_id, system, config_hash, seed)`; per-system `calibration_status`.
+* Subtle-drift generator + git/npm benign-update collector; response cache;
+  cluster-bootstrap AUC; McNemar on legitimate/malicious splits + Holm;
+  mixed-script-only homoglyph; provenance store documented as not implemented;
+  `data/artifact_trust/` gitignored.
+
 ### Added — Opt-in A/B arm `oberih_s3biz` (S3 business-lookup soften)
 
 * **Problem:** default Оберіг soft S3 (lite scale 0.55) plus mild S2 taint on

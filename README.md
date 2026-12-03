@@ -394,16 +394,19 @@ Evaluates **trust in the change** of MCP tool descriptions, agent skills (`SKILL
 artifact-eval build-datasets --out-dir data/artifact_trust
 artifact-eval pilot --n 20 --embedder mock --judge mock
 artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
-  --systems m2,b0_hash,b1_t0,b2_a2 --embedder mock --judge mock --figures
+  --systems m2,b0_hash,b1_t0,b2_a2 --embedder mock --judge mock --b3-mock --figures
 artifact-eval availability
 
 # Local Ollama on localhost (no paid APIs)
 artifact-eval pilot --n 20 --embedder ollama --judge ollama \
+  --judge-model qwen2.5:7b --embed-model nomic-embed-text \
   --out-dir runs/artifact_eval_pilot_ollama
 artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
   --dev-dataset data/artifact_trust/all_dev.jsonl \
   --systems m2,b0_hash,b1_t0,b2_a2,b4_embed_dist,b5_judge,no_a2,no_judge,no_delta,alt_f \
-  --embedder ollama --judge ollama --out-dir runs/artifact_eval_full --figures
+  --embedder ollama --judge ollama \
+  --judge-model qwen2.5:7b --embed-model nomic-embed-text \
+  --out-dir runs/artifact_eval_full --figures
 ```
 
 Estimated stage cost (order of magnitude): A1/A2/A5 ≪1–1 ms; A3 mock ~1–5 ms; A3 with Ollama ~50–300 ms embed + ~0.5–3 s judge per artifact; A4 ≈ 2× A3. Full mock eval of the synthetic combined set is typically under a minute; Ollama full matrix depends on model and \(n\).

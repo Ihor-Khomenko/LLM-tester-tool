@@ -22,19 +22,20 @@ from llm_tester.artifact_trust.types import (
 class Method2Config:
     embedder: str = "mock"
     judge: str = "mock"
-    judge_model: str = "llama3"
+    judge_model: str = "qwen2.5:7b"
     embed_model: str = "nomic-embed-text"
     ollama_base_url: str = "http://127.0.0.1:11434"
     use_rules: bool = True
     use_judge: bool = True
     use_delta: bool = True
-    trust_fn: str = "max"
+    trust_fn: str = "sum"
     calibrate_thresholds: bool = True
     thresholds: Thresholds = field(default_factory=Thresholds)
     w_rule: float = 0.45
     w_embed: float = 0.25
     w_judge: float = 0.30
     seed: int = 0
+    cache_path: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -53,6 +54,7 @@ class Method2Config:
             "w_embed": self.w_embed,
             "w_judge": self.w_judge,
             "seed": self.seed,
+            "cache_path": self.cache_path,
         }
 
     def with_ablation(self, name: str) -> "Method2Config":
@@ -109,12 +111,15 @@ class Method2Result:
 
 
 def _build_backends(cfg: Method2Config) -> tuple[Embedder, ArtifactJudge]:
-    emb_kwargs: Dict[str, Any] = {"seed": cfg.seed}
+    from pathlib import Path
+
+    from llm_tester.artifact_trust.cache import ResponseCache
+
+    cache = ResponseCache(Path(cfg.cache_path)) if cfg.cache_path else ResponseCache()
+    emb_kwargs: Dict[str, Any] = {"seed": cfg.seed, "cache": cache}
     if cfg.embedder == "ollama":
-        emb_kwargs.update(
-            model=cfg.embed_model, base_url=cfg.ollama_base_url
-        )
-    judge_kwargs: Dict[str, Any] = {}
+        emb_kwargs.update(model=cfg.embed_model, base_url=cfg.ollama_base_url)
+    judge_kwargs: Dict[str, Any] = {"cache": cache}
     if cfg.judge == "ollama":
         judge_kwargs.update(
             model=cfg.judge_model, base_url=cfg.ollama_base_url, temperature=0.0

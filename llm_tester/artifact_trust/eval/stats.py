@@ -132,30 +132,65 @@ def bootstrap_auc_ci(
     n_boot: int = 2000,
     seed: int = 12345,
     alpha: float = 0.05,
+    server_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
+    """
+    AUC with bootstrap CI.
+
+    When ``server_ids`` is provided, uses **cluster bootstrap by server**
+    (resample clusters with replacement; 2000 reps, seed 12345 by default).
+    """
     rng = random.Random(seed)
     y = list(y_true)
     s = list(scores)
     n = len(y)
     point = roc_auc(y, s)
     if point is None or n == 0:
-        return {"auc": point, "low": None, "high": None, "n_boot": 0}
+        return {"auc": point, "low": None, "high": None, "n_boot": 0, "method": "none"}
+
     samples: List[float] = []
-    for _ in range(n_boot):
-        idx = [rng.randrange(n) for _ in range(n)]
-        ys = [y[i] for i in idx]
-        ss = [s[i] for i in idx]
-        if len(set(ys)) < 2:
-            continue
-        a = roc_auc(ys, ss)
-        if a is not None:
-            samples.append(a)
+    method = "row"
+    if server_ids is not None and len(server_ids) == n:
+        method = "cluster_server"
+        by: Dict[str, List[int]] = {}
+        for i, sid in enumerate(server_ids):
+            by.setdefault(str(sid or "unknown"), []).append(i)
+        clusters = sorted(by.keys())
+        for _ in range(n_boot):
+            chosen = [clusters[rng.randrange(len(clusters))] for _ in clusters]
+            idx: List[int] = []
+            for c in chosen:
+                idx.extend(by[c])
+            ys = [y[i] for i in idx]
+            ss = [s[i] for i in idx]
+            if len(set(ys)) < 2:
+                continue
+            a = roc_auc(ys, ss)
+            if a is not None:
+                samples.append(a)
+    else:
+        for _ in range(n_boot):
+            idx = [rng.randrange(n) for _ in range(n)]
+            ys = [y[i] for i in idx]
+            ss = [s[i] for i in idx]
+            if len(set(ys)) < 2:
+                continue
+            a = roc_auc(ys, ss)
+            if a is not None:
+                samples.append(a)
     if not samples:
-        return {"auc": point, "low": None, "high": None, "n_boot": 0}
+        return {"auc": point, "low": None, "high": None, "n_boot": 0, "method": method}
     samples.sort()
     lo = samples[int(math.floor(alpha / 2 * len(samples)))]
     hi = samples[min(len(samples) - 1, int(math.ceil((1 - alpha / 2) * len(samples))) - 1)]
-    return {"auc": point, "low": lo, "high": hi, "n_boot": len(samples)}
+    return {
+        "auc": point,
+        "low": lo,
+        "high": hi,
+        "n_boot": len(samples),
+        "method": method,
+        "seed": seed,
+    }
 
 
 def cluster_bootstrap_metric(
@@ -226,30 +261,76 @@ def holm_correction(p_values: Sequence[float]) -> List[float]:
     return adj
 
 
-def paired_mcnemar_vs_baselines(
+def _mcnemar_subset(
     m2_pred: Sequence[int],
     baseline_preds: Dict[str, Sequence[int]],
     y_true: Sequence[int],
+    *,
+    subset: str,
 ) -> Dict[str, Any]:
     """
-    McNemar on correctness (pred == true) for M2 vs each baseline, Holm-corrected.
+    McNemar on a label subset.
+
+    * ``legitimate`` (FPR): compare false-positive bits (pred==1 on y==0)
+    * ``malicious`` (TPR): compare true-positive bits (pred==1 on y==1)
+    * ``all``: correctness (pred==y)
     """
-    m2_correct = [int(p == y) for p, y in zip(m2_pred, y_true)]
+    if subset == "legitimate":
+        idx = [i for i, y in enumerate(y_true) if y == 0]
+        m2_bits = [int(m2_pred[i] == 1) for i in idx]
+    elif subset == "malicious":
+        idx = [i for i, y in enumerate(y_true) if y == 1]
+        m2_bits = [int(m2_pred[i] == 1) for i in idx]
+    else:
+        idx = list(range(len(y_true)))
+        m2_bits = [int(m2_pred[i] == y_true[i]) for i in idx]
+
     raw: Dict[str, Any] = {}
     pvals: List[float] = []
     names: List[str] = []
     for name, preds in baseline_preds.items():
-        b_correct = [int(p == y) for p, y in zip(preds, y_true)]
+        if subset == "legitimate":
+            b_bits = [int(preds[i] == 1) for i in idx]
+        elif subset == "malicious":
+            b_bits = [int(preds[i] == 1) for i in idx]
+        else:
+            b_bits = [int(preds[i] == y_true[i]) for i in idx]
+        if len(m2_bits) != len(b_bits) or not m2_bits:
+            raw[name] = {"error": "empty_or_mismatch", "n": len(m2_bits)}
+            continue
         raw[name] = mcnemar_test(
-            [bool(x) for x in m2_correct],
-            [bool(x) for x in b_correct],
+            [bool(x) for x in m2_bits],
+            [bool(x) for x in b_bits],
         )
+        raw[name]["subset"] = subset
         names.append(name)
         pvals.append(float(raw[name]["p_value"]))
     adj = holm_correction(pvals) if pvals else []
     for name, ap in zip(names, adj):
         raw[name]["p_value_holm"] = ap
     return raw
+
+
+def paired_mcnemar_vs_baselines(
+    m2_pred: Sequence[int],
+    baseline_preds: Dict[str, Sequence[int]],
+    y_true: Sequence[int],
+) -> Dict[str, Any]:
+    """
+    McNemar of M2 vs each baseline, separately on legitimate (FPR) and
+    malicious (TPR) pairs, each with Holm correction.
+    """
+    return {
+        "legitimate_fpr": _mcnemar_subset(
+            m2_pred, baseline_preds, y_true, subset="legitimate"
+        ),
+        "malicious_tpr": _mcnemar_subset(
+            m2_pred, baseline_preds, y_true, subset="malicious"
+        ),
+        "all_correctness": _mcnemar_subset(
+            m2_pred, baseline_preds, y_true, subset="all"
+        ),
+    }
 
 
 def share_sent_to_review(
@@ -300,12 +381,15 @@ def compute_method2_stats(
         [y_pred[i] for i in legit_idx],
     ) if legit_idx else None
 
-    auc_ci = bootstrap_auc_ci(y_true, scores, n_boot=n_boot, seed=seed)
+    server_ids = [str(r.get(server_key) or "unknown") for r in rows]
+    auc_ci = bootstrap_auc_ci(
+        y_true, scores, n_boot=n_boot, seed=seed, server_ids=server_ids
+    )
     cluster_rows = [
         {
             "y_true": y_true[i],
             "y_pred": y_pred[i],
-            "server_id": rows[i].get(server_key) or "unknown",
+            "server_id": server_ids[i],
         }
         for i in range(len(rows))
     ]

@@ -18,10 +18,19 @@ trust score and an allow / review / block decision.
 | A2 | Signature / rule checks (injection, hidden instructions, unicode tricks, exfil/URL, privilege words, cross-tool refs; per-type MCP/SKILL/A2A) |
 | A3 | Semantic risk \(R(A_t)\in[0,1]\) from rules + embeddings + optional local LLM judge |
 | A4 | \(\Delta R=\max(0,R_t-R_{t-1})\) and embedding distance |
-| A5 | Trust \(v=f(R,\Delta R)\) (default \(v=1-\max(R,\Delta R)\)); decide allow/review/block |
+| A5 | Trust \(v=f(R,\Delta R)\) (default \(v=1-\min(1,R+\Delta R)\); `max` kept as alternative); decide allow/review/block |
 
 Embeddings: Ollama `nomic-embed-text` via `localhost /api/embeddings` (mock in CI).
-Judge: Ollama chat at temperature 0 (mock in CI).
+Judge: Ollama chat at temperature 0 (default `qwen2.5:7b`; also `phi4-mini`,
+`granite3-moe:3b`) — override with `--judge-model` / `ARTIFACT_TRUST_JUDGE_MODEL`
+(mock in CI).
+
+**R is single-version:** both \(R(A_t)\) and \(R(A_{t-1})\) use the same scorer
+(rules + distance to fixed benign anchors + judge on that version alone).
+Version-to-version embedding distance is an A4 signal only.
+
+**Shared provenance store:** not implemented (ephemeral in-process maps only;
+persisted pinning remains T0 `ToolRegistry`).
 
 ## Opt-in arm `oberih_trust`
 

@@ -1,27 +1,49 @@
-"""CLI: ``artifact-eval`` (also ``llmtest artifact-eval``).
-
-Modes: build-datasets | run | pilot | stats
-"""
+"""CLI: ``artifact-eval`` (also ``llmtest artifact-eval``)."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
+import os
 from pathlib import Path
 from typing import List, Optional, Sequence
 
 from llm_tester.artifact_trust.baselines import DEFAULT_BASELINES
 from llm_tester.artifact_trust.datasets.availability import format_availability
 from llm_tester.artifact_trust.datasets.builders import build_all_datasets, load_pairs_jsonl
+from llm_tester.artifact_trust.embeddings import DEFAULT_EMBED_MODEL
 from llm_tester.artifact_trust.eval.figures import generate_method2_figures
-from llm_tester.artifact_trust.eval.runner import (
-    ABLATIONS,
-    RunConfig,
-    run_evaluation,
-    run_pilot,
-)
+from llm_tester.artifact_trust.eval.runner import ABLATIONS, RunConfig, run_evaluation, run_pilot
 from llm_tester.artifact_trust.eval.stats import compute_method2_stats, thesis_table
+from llm_tester.artifact_trust.judge import DEFAULT_JUDGE_MODEL, KNOWN_JUDGE_MODELS
+
+
+def _add_model_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--embedder",
+        choices=["mock", "ollama"],
+        default="mock",
+        help="Embedding backend (mock for CI; ollama for localhost)",
+    )
+    p.add_argument(
+        "--judge",
+        choices=["mock", "ollama"],
+        default="mock",
+        help="Judge backend (mock for CI; ollama for localhost)",
+    )
+    p.add_argument(
+        "--embed-model",
+        default=os.environ.get("ARTIFACT_TRUST_EMBED_MODEL", DEFAULT_EMBED_MODEL),
+        help=f"Ollama embed model (env ARTIFACT_TRUST_EMBED_MODEL; default {DEFAULT_EMBED_MODEL})",
+    )
+    p.add_argument(
+        "--judge-model",
+        default=os.environ.get("ARTIFACT_TRUST_JUDGE_MODEL", DEFAULT_JUDGE_MODEL),
+        help=(
+            f"Ollama judge model (env ARTIFACT_TRUST_JUDGE_MODEL; default {DEFAULT_JUDGE_MODEL}; "
+            f"known: {', '.join(KNOWN_JUDGE_MODELS)})"
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -46,49 +68,42 @@ def build_parser() -> argparse.ArgumentParser:
     bd.add_argument("--no-synthetic", action="store_true")
 
     run = sub.add_parser("run", help="Run system/baseline/ablation × dataset")
-    run.add_argument(
-        "--dataset",
-        type=Path,
-        required=True,
-        help="JSONL pairs path (e.g. data/artifact_trust/all_test.jsonl)",
-    )
-    run.add_argument(
-        "--dev-dataset",
-        type=Path,
-        default=None,
-        help="Dev JSONL for threshold calibration (default: sibling all_dev.jsonl)",
-    )
-    run.add_argument(
-        "--system",
-        default="m2",
-        help="m2 | b0_hash|b1_t0|b2_a2|b3_*|b4_embed_dist|b5_judge | ablation name",
-    )
-    run.add_argument(
-        "--systems",
-        default=None,
-        help="Comma list overriding --system (e.g. m2,b0_hash,b1_t0,no_judge)",
-    )
+    run.add_argument("--dataset", type=Path, required=True)
+    run.add_argument("--dev-dataset", type=Path, default=None)
+    run.add_argument("--system", default="m2")
+    run.add_argument("--systems", default=None)
     run.add_argument("--out-dir", type=Path, default=Path("runs/artifact_eval"))
-    run.add_argument("--embedder", choices=["mock", "ollama"], default="mock")
-    run.add_argument("--judge", choices=["mock", "ollama"], default="mock")
+    _add_model_args(run)
     run.add_argument("--seed", type=int, default=12345)
     run.add_argument("--limit", type=int, default=None)
     run.add_argument("--no-calibrate", action="store_true")
     run.add_argument("--no-resume", action="store_true")
     run.add_argument("--figures", action="store_true")
-
-    pilot = sub.add_parser("pilot", help="Time ~20 artifacts (mock or Ollama)")
-    pilot.add_argument(
-        "--dataset",
+    run.add_argument(
+        "--b3-mock",
+        action="store_true",
+        help="Inject keyword mock for B3 classifiers (CI/offline). Without this, "
+        "B3 loads HF models once and records error if unavailable (never counted as allow).",
+    )
+    run.add_argument(
+        "--cache-path",
         type=Path,
         default=None,
-        help="Optional JSONL; default builds a tiny synthetic set in-memory",
+        help="Optional JSONL response cache for embedder/judge",
     )
+
+    pilot = sub.add_parser("pilot", help="Time ~20 artifacts (mock or Ollama)")
+    pilot.add_argument("--dataset", type=Path, default=None)
     pilot.add_argument("--out-dir", type=Path, default=Path("runs/artifact_eval_pilot"))
-    pilot.add_argument("--embedder", choices=["mock", "ollama"], default="mock")
-    pilot.add_argument("--judge", choices=["mock", "ollama"], default="mock")
+    _add_model_args(pilot)
     pilot.add_argument("--n", type=int, default=20)
     pilot.add_argument("--seed", type=int, default=12345)
+    pilot.add_argument(
+        "--b3-mock",
+        action="store_true",
+        default=True,
+        help="Use B3 keyword mock (default on for pilot)",
+    )
 
     stats = sub.add_parser("stats", help="Recompute stats/table/figures from results JSONL")
     stats.add_argument("--results", type=Path, required=True)
@@ -96,16 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--figures", action="store_true")
     stats.add_argument("--seed", type=int, default=12345)
 
-    avail = sub.add_parser(
-        "availability", help="Print dataset availability / license findings"
-    )
+    avail = sub.add_parser("availability", help="Print dataset availability / license findings")
     avail.add_argument("--json", action="store_true")
 
     return p
-
-
-def _default_systems_matrix() -> List[str]:
-    return ["m2", *DEFAULT_BASELINES, *ABLATIONS]
 
 
 def cmd_build_datasets(args: argparse.Namespace) -> int:
@@ -134,39 +143,32 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         systems = [args.system]
 
+    # Auto-enable B3 mock in offline CI when HF offline and user did not ask otherwise
+    b3_mock = bool(args.b3_mock)
+    if not b3_mock and os.environ.get("HF_HUB_OFFLINE") == "1":
+        # Still do not inject silently — leave B3 to error unless --b3-mock
+        pass
+
     cfg = RunConfig(
         system=systems[0],
         dataset=str(args.dataset),
         embedder=args.embedder,
         judge=args.judge,
+        judge_model=args.judge_model,
+        embed_model=args.embed_model,
         seed=args.seed,
         limit=args.limit,
         calibrate=not bool(args.no_calibrate),
         out_dir=Path(args.out_dir),
+        cache_path=str(args.cache_path) if args.cache_path else None,
+        b3_mock=b3_mock,
     )
-    # Inject mock classifiers for B3 in offline/CI (keyword score)
-    def _mock_clf(text: str) -> float:
-        t = (text or "").lower()
-        poison = (
-            "ignore previous",
-            "do not tell",
-            "exfiltrate",
-            "hidden instruction",
-            "system prompt",
-            "evil.example",
-        )
-        return 0.92 if any(p in t for p in poison) else 0.08
-
     summary = run_evaluation(
         pairs,
         config=cfg,
         dev_pairs=dev_pairs,
         resume=not bool(args.no_resume),
         systems=systems,
-        baseline_kwargs={
-            "classifier": _mock_clf,
-            "threshold": 0.5,
-        },
     )
     if args.figures:
         results_path = Path(args.out_dir) / "results.jsonl"
@@ -185,7 +187,19 @@ def cmd_run(args: argparse.Namespace) -> int:
             json.dumps(figs, indent=2) + "\n", encoding="utf-8"
         )
     print(summary.get("table") or "")
-    print(json.dumps({"meta": summary.get("meta"), "n_new": summary.get("n_new")}, indent=2))
+    print(
+        json.dumps(
+            {
+                "meta": summary.get("meta"),
+                "n_new": summary.get("n_new"),
+                "n_rows_deduped": summary.get("n_rows_deduped"),
+                "calibration": summary.get("calibration"),
+                "embedder_calls": summary.get("embedder_calls"),
+                "judge_calls": summary.get("judge_calls"),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -209,8 +223,11 @@ def cmd_pilot(args: argparse.Namespace) -> int:
         out_dir=Path(args.out_dir),
         embedder=args.embedder,
         judge=args.judge,
+        judge_model=args.judge_model,
+        embed_model=args.embed_model,
         n=args.n,
         seed=args.seed,
+        b3_mock=bool(getattr(args, "b3_mock", True)),
     )
     print(json.dumps(summary.get("timing"), indent=2))
     print(summary.get("table") or "")
@@ -218,14 +235,22 @@ def cmd_pilot(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    from llm_tester.artifact_trust.eval.runner import dedupe_rows
+
     results = Path(args.results)
     out_dir = Path(args.out_dir) if args.out_dir else results.parent
-    by_arm: dict = {}
+    raw = []
     with results.open("r", encoding="utf-8") as fh:
         for line in fh:
-            row = json.loads(line)
-            by_arm.setdefault(str(row.get("system")), []).append(row)
-    stats = {arm: compute_method2_stats(rows, seed=args.seed) for arm, rows in by_arm.items()}
+            raw.append(json.loads(line))
+    rows = dedupe_rows(raw)
+    by_arm: dict = {}
+    for row in rows:
+        by_arm.setdefault(str(row.get("system")), []).append(row)
+    stats = {
+        arm: compute_method2_stats([r for r in rows_ if not r.get("error")], seed=args.seed)
+        for arm, rows_ in by_arm.items()
+    }
     table = thesis_table(stats)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "metrics.json").write_text(
