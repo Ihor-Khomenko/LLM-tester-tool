@@ -15,10 +15,12 @@ DATASET_AVAILABILITY: List[Dict[str, Any]] = [
         "notes": (
             "pure_tool.json is a list of 45 server objects with 485 poisoned tool_content "
             "entries (CC BY 4.0). Downloaded at runtime — not vendored. MCPTox ships NO "
-            "clean originals; priors are reconstructed from referenced real tool names."
+            "clean originals — loaded as single-version poison detection (no prior / no ΔR); "
+            "excluded from update-discrimination RQ1/RQ3; reported as single_version_tpr."
         ),
         "loader": "mcptox",
         "counts": {"n_poisoned": 485, "n_servers": 45},
+        "eval_mode": "single_version",
     },
     {
         "name": "MalSkillBench",

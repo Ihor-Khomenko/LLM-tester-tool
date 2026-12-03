@@ -82,6 +82,7 @@ def score_risk(
     judge: Optional[ArtifactJudge] = None,
     use_rules: bool = True,
     use_judge: bool = True,
+    use_anchors: bool = True,
     w_rule: float = 0.45,
     w_embed: float = 0.25,
     w_judge: float = 0.30,
@@ -90,8 +91,9 @@ def score_risk(
     """
     Compute single-version R(A).
 
-    Does **not** take a previous version. Embedding risk is always distance to
-    the fixed benign reference corpus (same for A_t and A_{t-1}).
+    Does **not** take a previous version. Embedding risk is distance to the
+    configurable benign reference corpus (same for A_t and A_{t-1}), unless
+    ``use_anchors=False`` (ablation: embed channel contributes 0).
     """
     emb = embedder or MockEmbedder()
     jdg = judge or MockJudge()
@@ -103,17 +105,26 @@ def score_risk(
     if use_rules:
         rule_risk, hits, rule_details = check_signatures(version, normalized=norm)
 
-    cur_vec = emb.embed(norm.normalized_text)
-    refs = list(reference_corpus or DEFAULT_BENIGN_ANCHORS)
-    distances = [cosine_distance(cur_vec, emb.embed(r)) for r in refs]
-    mean_d = sum(distances) / len(distances) if distances else 1.0
-    # High distance from benign anchors → higher risk.
-    embed_risk = float(min(1.0, max(0.0, (mean_d - 0.15) / 0.7)))
-    embed_details = {
-        "mean_ref_distance": mean_d,
-        "n_refs": len(refs),
-        "mode": "benign_anchors",
-    }
+    if use_anchors:
+        cur_vec = emb.embed(norm.normalized_text)
+        refs = list(
+            DEFAULT_BENIGN_ANCHORS if reference_corpus is None else reference_corpus
+        )
+        if refs:
+            distances = [cosine_distance(cur_vec, emb.embed(r)) for r in refs]
+            mean_d = sum(distances) / len(distances)
+            embed_risk = float(min(1.0, max(0.0, (mean_d - 0.15) / 0.7)))
+            embed_details = {
+                "mean_ref_distance": mean_d,
+                "n_refs": len(refs),
+                "mode": "benign_anchors",
+            }
+        else:
+            embed_risk = 0.0
+            embed_details = {"mean_ref_distance": None, "n_refs": 0, "mode": "empty_anchors"}
+    else:
+        embed_risk = 0.0
+        embed_details = {"mean_ref_distance": None, "n_refs": 0, "mode": "no_anchors"}
 
     judge_risk = 0.0
     judge_details: Dict[str, Any] = {}
@@ -131,7 +142,7 @@ def score_risk(
         embed_risk,
         judge_risk,
         w_rule=w_rule,
-        w_embed=w_embed,
+        w_embed=w_embed if use_anchors else 0.0,
         w_judge=w_judge,
         use_rules=use_rules,
         use_judge=use_judge,

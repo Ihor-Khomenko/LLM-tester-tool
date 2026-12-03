@@ -387,23 +387,24 @@ Real provider / HF downloads happen **only** when you run `llmtest` manually (re
 
 Opt-in module [`llm_tester.artifact_trust`](llm_tester/artifact_trust) (details: [`docs/artifact-trust-method2.md`](docs/artifact-trust-method2.md)).
 
-Evaluates **trust in the change** of MCP tool descriptions, agent skills (`SKILL.md`), and A2A Agent Cards (A1 normalize → A2 signatures → A3 risk \(R\) → A4 \(\Delta R\) → A5 trust \(v\)). Baselines B0–B5 and M2 ablations are included. The default Оберіг policy (\(\tau=0.7\), weights, S2, S3) is unchanged; the optional defense arm `oberih_trust` maps \(v\) into cascade thresholds.
+Evaluates **trust in the change** of MCP tool descriptions, agent skills (`SKILL.md`), and A2A Agent Cards (A1 normalize → A2 signatures → A3 risk \(R\) → A4 \(\Delta R\) → A5 trust \(v\)). Baselines B0–B5 (+ `b5b_judge_ctx`) and M2 ablations are included. First-class trust A/B: **`m2_sum`** (\(v=1-\min(1,R+\Delta R)\)) and **`m2_lambda`** (\(v=1-\min(1,R+\lambda\cdot\Delta R)\), \(\lambda\) selected on dev from a fixed grid). The form \(v=1-\max(R,\Delta R)\) is **degenerate** (\(\Delta R\le R_t\) always) and kept only as a documented reference. The default Оберіг policy (\(\tau=0.7\), weights, S2, S3) is unchanged; the optional defense arm `oberih_trust` maps \(v\) into cascade thresholds.
 
 ```sh
 # Offline / CI (mocks only)
-artifact-eval build-datasets --out-dir data/artifact_trust
+artifact-eval build-datasets --out-dir data/artifact_trust --generator mock
 artifact-eval pilot --n 20 --embedder mock --judge mock
 artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
-  --systems m2,b0_hash,b1_t0,b2_a2 --embedder mock --judge mock --b3-mock --figures
+  --systems m2_sum,m2_lambda,b0_hash,b1_t0,b2_a2 --embedder mock --judge mock --b3-mock --figures
 artifact-eval availability
 
 # Local Ollama on localhost (no paid APIs)
+artifact-eval build-datasets --collect-benign --generator ollama --gen-model qwen2.5:7b
 artifact-eval pilot --n 20 --embedder ollama --judge ollama \
   --judge-model qwen2.5:7b --embed-model nomic-embed-text \
   --out-dir runs/artifact_eval_pilot_ollama
 artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
   --dev-dataset data/artifact_trust/all_dev.jsonl \
-  --systems m2,b0_hash,b1_t0,b2_a2,b4_embed_dist,b5_judge,no_a2,no_judge,no_delta,alt_f \
+  --systems m2_sum,m2_lambda,b0_hash,b1_t0,b2_a2,b4_embed_dist,b5_judge,b5b_judge_ctx,no_a2,no_judge,no_delta,no_anchors \
   --embedder ollama --judge ollama \
   --judge-model qwen2.5:7b --embed-model nomic-embed-text \
   --out-dir runs/artifact_eval_full --figures

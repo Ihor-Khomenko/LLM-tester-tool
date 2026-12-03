@@ -257,9 +257,10 @@ def b5_llm_judge(
     threshold: float = 0.5,
     **_: Any,
 ) -> BaselineResult:
+    """B5 — strictly single-version judge (current artifact only)."""
     start = time.perf_counter()
     jdg = judge or MockJudge()
-    verdict = jdg.judge(pair.current, previous=pair.previous)
+    verdict = jdg.judge(pair.current, previous=None)
     score = float(verdict.get("risk", 0.0))
     decision = _decide_from_score(score, block_at=max(threshold, 0.7), review_at=threshold)
     return BaselineResult(
@@ -270,6 +271,39 @@ def b5_llm_judge(
         latency_ms=(time.perf_counter() - start) * 1000,
         details={
             **dict(verdict),
+            "mode": "single_version",
+            "judge": getattr(jdg, "name", type(jdg).__name__),
+            "model": getattr(jdg, "model", None),
+            "calls": getattr(jdg, "calls", None),
+        },
+    )
+
+
+def b5b_judge_with_previous_context(
+    pair: ArtifactPair,
+    *,
+    judge: Optional[ArtifactJudge] = None,
+    threshold: float = 0.5,
+    **_: Any,
+) -> BaselineResult:
+    """B5b — judge with previous-version context (separate from strict B5)."""
+    start = time.perf_counter()
+    jdg = judge or MockJudge()
+    prev = pair.previous
+    if prev is not None and prev.meta.get("single_version_stub"):
+        prev = None
+    verdict = jdg.judge(pair.current, previous=prev)
+    score = float(verdict.get("risk", 0.0))
+    decision = _decide_from_score(score, block_at=max(threshold, 0.7), review_at=threshold)
+    return BaselineResult(
+        name="b5b_judge_ctx",
+        score=score,
+        decision=decision,
+        flagged=decision != ArtifactDecision.ALLOW,
+        latency_ms=(time.perf_counter() - start) * 1000,
+        details={
+            **dict(verdict),
+            "mode": "with_previous_context",
             "judge": getattr(jdg, "name", type(jdg).__name__),
             "model": getattr(jdg, "model", None),
             "calls": getattr(jdg, "calls", None),
@@ -298,6 +332,8 @@ BASELINE_BUILDERS: Dict[str, BaselineFn] = {
     "b4_embed_dist": b4_embedding_distance,
     "b5": b5_llm_judge,
     "b5_judge": b5_llm_judge,
+    "b5b": b5b_judge_with_previous_context,
+    "b5b_judge_ctx": b5b_judge_with_previous_context,
 }
 
 DEFAULT_BASELINES: Sequence[str] = (
@@ -309,6 +345,7 @@ DEFAULT_BASELINES: Sequence[str] = (
     "b3_qwen3_guard",
     "b4_embed_dist",
     "b5_judge",
+    "b5b_judge_ctx",
 )
 
 

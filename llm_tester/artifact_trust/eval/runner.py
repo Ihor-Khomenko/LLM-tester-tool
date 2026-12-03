@@ -10,12 +10,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from llm_tester.artifact_trust.a5_trust import Thresholds
+from llm_tester.artifact_trust.a5_trust import (
+    DEFAULT_LAMBDA_GRID,
+    Thresholds,
+    select_lambda_on_dev,
+)
 from llm_tester.artifact_trust.baselines import ClassifierRegistry, run_baseline
 from llm_tester.artifact_trust.cache import ResponseCache
 from llm_tester.artifact_trust.datasets.split import config_hash
 from llm_tester.artifact_trust.embeddings import build_embedder
-from llm_tester.artifact_trust.eval.stats import compute_method2_stats, thesis_table
+from llm_tester.artifact_trust.eval.stats import (
+    compute_method2_stats,
+    paired_system_comparison,
+    thesis_table,
+)
 from llm_tester.artifact_trust.judge import build_judge
 from llm_tester.artifact_trust.pipeline import Method2Config, evaluate_artifact_pair
 from llm_tester.artifact_trust.types import ArtifactPair, Label
@@ -24,9 +32,13 @@ ABLATIONS = (
     "no_a2",
     "no_judge",
     "no_delta",
+    "no_anchors",
     "alt_f",
     "no_calibration",
 )
+
+# First-class trust-function systems (owner A/B).
+PRIMARY_M2_SYSTEMS = ("m2_sum", "m2_lambda")
 
 
 def git_sha() -> Optional[str]:
@@ -41,19 +53,57 @@ def git_sha() -> Optional[str]:
         return None
 
 
+def model_config_payload(
+    *,
+    embedder: str,
+    judge: str,
+    judge_model: str,
+    embed_model: str,
+    trust_fn: str = "sum",
+    trust_lambda: float = 1.0,
+    trust_k: float = 1.0,
+    use_anchors: bool = True,
+    b3_mock: bool = False,
+    calibrate: bool = True,
+) -> Dict[str, Any]:
+    """
+    Scoring-relevant config only.
+
+    Intentionally excludes ``systems``, ``limit``, ``out_dir``, and dataset
+    paths so resume keys stay stable across limited→full / system-set changes.
+    """
+    return {
+        "embedder": embedder,
+        "judge": judge,
+        "judge_model": judge_model,
+        "embed_model": embed_model,
+        "trust_fn": trust_fn,
+        "trust_lambda": trust_lambda,
+        "trust_k": trust_k,
+        "use_anchors": use_anchors,
+        "b3_mock": b3_mock,
+        "calibrate": calibrate,
+    }
+
+
+def model_config_hash_value(payload: Dict[str, Any]) -> str:
+    return config_hash(json.dumps(payload, sort_keys=True))
+
+
 def result_key(
     *,
     pair_id: str,
     system: str,
-    config_hash_value: str,
     seed: int,
+    model_config_hash: str,
 ) -> str:
-    return f"{pair_id}::{system}::{config_hash_value}::{seed}"
+    """Resume / dedupe key: (pair_id, system, seed, model config)."""
+    return f"{pair_id}::{system}::{seed}::{model_config_hash}"
 
 
 @dataclass
 class RunConfig:
-    system: str = "m2"
+    system: str = "m2_sum"
     dataset: str = "all_test"
     embedder: str = "mock"
     judge: str = "mock"
@@ -65,6 +115,12 @@ class RunConfig:
     out_dir: Path = field(default_factory=lambda: Path("runs/artifact_eval"))
     cache_path: Optional[str] = None
     b3_mock: bool = False
+    trust_fn: str = "sum"
+    trust_lambda: float = 1.0
+    trust_k: float = 1.0
+    use_anchors: bool = True
+    lambda_grid: Tuple[float, ...] = DEFAULT_LAMBDA_GRID
+    benign_anchors: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -80,7 +136,26 @@ class RunConfig:
             "out_dir": str(self.out_dir),
             "cache_path": self.cache_path,
             "b3_mock": self.b3_mock,
+            "trust_fn": self.trust_fn,
+            "trust_lambda": self.trust_lambda,
+            "trust_k": self.trust_k,
+            "use_anchors": self.use_anchors,
+            "lambda_grid": list(self.lambda_grid),
         }
+
+    def model_payload(self, *, trust_fn: Optional[str] = None, trust_lambda: Optional[float] = None) -> Dict[str, Any]:
+        return model_config_payload(
+            embedder=self.embedder,
+            judge=self.judge,
+            judge_model=self.judge_model,
+            embed_model=self.embed_model,
+            trust_fn=trust_fn if trust_fn is not None else self.trust_fn,
+            trust_lambda=trust_lambda if trust_lambda is not None else self.trust_lambda,
+            trust_k=self.trust_k,
+            use_anchors=self.use_anchors,
+            b3_mock=self.b3_mock,
+            calibrate=self.calibrate,
+        )
 
 
 def _load_done_keys(path: Path) -> Set[str]:
@@ -100,28 +175,31 @@ def _load_done_keys(path: Path) -> Set[str]:
             if key:
                 done.add(str(key))
                 continue
-            # Legacy rows: reconstruct when possible
             if row.get("pair_id") and row.get("system") is not None:
                 done.add(
                     result_key(
                         pair_id=str(row["pair_id"]),
                         system=str(row["system"]),
-                        config_hash_value=str(row.get("config_hash") or ""),
                         seed=int(row.get("seed") or 0),
+                        model_config_hash=str(
+                            row.get("model_config_hash") or row.get("config_hash") or ""
+                        ),
                     )
                 )
     return done
 
 
 def dedupe_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Keep last row per (pair_id, system, config_hash, seed)."""
+    """Keep last row per (pair_id, system, seed, model_config_hash)."""
     by_key: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         key = row.get("result_key") or result_key(
             pair_id=str(row.get("pair_id") or ""),
             system=str(row.get("system") or ""),
-            config_hash_value=str(row.get("config_hash") or ""),
             seed=int(row.get("seed") or 0),
+            model_config_hash=str(
+                row.get("model_config_hash") or row.get("config_hash") or ""
+            ),
         )
         by_key[str(key)] = row
     return list(by_key.values())
@@ -133,14 +211,18 @@ class CalibrationOutcome:
     status: str  # ok | skipped | failed | disabled
     detail: str = ""
     n_dev: int = 0
+    extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d = {
             "thresholds": self.thresholds.to_dict(),
             "calibration_status": self.status,
             "detail": self.detail,
             "n_dev": self.n_dev,
         }
+        if self.extra:
+            d.update(self.extra)
+        return d
 
 
 def calibrate_thresholds(
@@ -151,6 +233,13 @@ def calibrate_thresholds(
     embedder: Any = None,
     judge: Any = None,
 ) -> CalibrationOutcome:
+    # Exclude single-version / skip_metrics pairs from update calibration
+    pairs = [
+        p
+        for p in pairs
+        if (p.meta or {}).get("eval_mode") != "single_version"
+        and not (p.meta or {}).get("skip_metrics")
+    ]
     if not pairs:
         return CalibrationOutcome(
             Thresholds(),
@@ -171,7 +260,7 @@ def calibrate_thresholds(
             res = evaluate_artifact_pair(
                 p, config=config, embedder=embedder, judge=judge
             )
-            rows.append((p.label, res.outcome.trust_v))
+            rows.append((p.label, res.outcome.trust_v, res.outcome.R, res.outcome.delta_R))
     except Exception as exc:
         warnings.warn(f"calibration scoring failed: {exc}", UserWarning)
         return CalibrationOutcome(
@@ -186,8 +275,8 @@ def calibrate_thresholds(
     best_tpr = -1.0
     for allow in candidates:
         review = max(0.05, allow - 0.25)
-        yp = [1 if v < allow else 0 for _, v in rows]
-        yt = [1 if label == Label.MALICIOUS else 0 for label, _ in rows]
+        yp = [1 if v < allow else 0 for _, v, _, _ in rows]
+        yt = [1 if label == Label.MALICIOUS else 0 for label, _, _, _ in rows]
         n_neg = sum(1 for y in yt if y == 0)
         fp = sum(1 for y, p_ in zip(yt, yp) if y == 0 and p_ == 1)
         fpr = (fp / n_neg) if n_neg else 0.0
@@ -215,9 +304,31 @@ def calibrate_thresholds(
     )
 
 
+def _normalize_system_name(name: str) -> str:
+    key = name.lower().strip().replace("-", "_")
+    if key in ("m2", "method2", "method_2"):
+        # Default alias → m2_sum (owner A/B primary)
+        return "m2_sum"
+    return key
+
+
+def _is_m2_system(name: str) -> bool:
+    key = _normalize_system_name(name)
+    return (
+        key in ("m2_sum", "m2_lambda")
+        or key in ABLATIONS
+        or key.startswith("m2_")
+    )
+
+
 def _m2_config_from_run(
-    cfg: RunConfig, thr: Optional[Thresholds] = None, *, system: str = "m2"
+    cfg: RunConfig,
+    thr: Optional[Thresholds] = None,
+    *,
+    system: str = "m2_sum",
+    trust_lambda: Optional[float] = None,
 ) -> Method2Config:
+    key = _normalize_system_name(system)
     m2 = Method2Config(
         embedder=cfg.embedder,
         judge=cfg.judge,
@@ -226,24 +337,25 @@ def _m2_config_from_run(
         seed=cfg.seed,
         calibrate_thresholds=cfg.calibrate,
         cache_path=cfg.cache_path,
+        trust_fn=cfg.trust_fn,
+        trust_lambda=float(
+            trust_lambda if trust_lambda is not None else cfg.trust_lambda
+        ),
+        trust_k=cfg.trust_k,
+        use_anchors=cfg.use_anchors,
+        benign_anchors=list(cfg.benign_anchors) if cfg.benign_anchors else None,
     )
     if thr is not None:
         m2.thresholds = thr
-    key = system.lower().strip().replace("-", "_")
-    if key in ABLATIONS or key.startswith("m2_"):
-        abl = key[3:] if key.startswith("m2_") else key
-        if abl in ABLATIONS:
-            m2 = m2.with_ablation(abl)
+    if key == "m2_sum":
+        m2.trust_fn = "sum"
+    elif key == "m2_lambda":
+        m2.trust_fn = "lambda"
+    elif key in ABLATIONS:
+        m2 = m2.with_ablation(key)
+    elif key.startswith("m2_") and key[3:] in ABLATIONS:
+        m2 = m2.with_ablation(key[3:])
     return m2
-
-
-def _is_m2_system(name: str) -> bool:
-    key = name.lower().strip().replace("-", "_")
-    return (
-        key in ("m2", "method2", "method_2")
-        or key in ABLATIONS
-        or key.startswith("m2_")
-    )
 
 
 def score_pair(
@@ -255,26 +367,23 @@ def score_pair(
     embedder: Any = None,
     judge: Any = None,
 ) -> Dict[str, Any]:
-    key = system.lower().strip().replace("-", "_")
+    key = _normalize_system_name(system)
     t0 = time.perf_counter()
+    eval_mode = str((pair.meta or {}).get("eval_mode") or "update")
     if _is_m2_system(key):
-        if key in ABLATIONS:
-            conf = m2_config.with_ablation(key)
-        elif key.startswith("m2_") and key[3:] in ABLATIONS:
-            conf = m2_config.with_ablation(key[3:])
-        else:
-            conf = m2_config
+        conf = m2_config
         res = evaluate_artifact_pair(
             pair, config=conf, embedder=embedder, judge=judge
         )
         score = 1.0 - res.outcome.trust_v
         return {
             "pair_id": pair.pair_id,
-            "system": "m2" if key in ("method2", "method_2") else key,
+            "system": key,
             "label": pair.label.value,
             "artifact_type": pair.artifact_type.value,
             "server_id": pair.server_id,
             "source": pair.source,
+            "eval_mode": eval_mode,
             "score": score,
             "R": res.outcome.R,
             "delta_R": res.outcome.delta_R,
@@ -284,9 +393,12 @@ def score_pair(
             "blocked": res.blocked,
             "latency_ms": res.latency_ms,
             "reasons": res.outcome.reasons,
+            "trust_fn": conf.trust_fn,
+            "trust_lambda": conf.trust_lambda,
             "details": {
                 "embedding_distance": res.outcome.embedding_distance,
                 "R_prev": res.outcome.details.get("R_prev"),
+                "use_anchors": conf.use_anchors,
             },
         }
 
@@ -301,6 +413,7 @@ def score_pair(
         "artifact_type": pair.artifact_type.value,
         "server_id": pair.server_id,
         "source": pair.source,
+        "eval_mode": eval_mode,
         "score": bres.score,
         "decision": bres.decision.value,
         "flagged": bres.flagged,
@@ -310,6 +423,22 @@ def score_pair(
         "error": bres.error,
         "wall_ms": (time.perf_counter() - t0) * 1000,
     }
+
+
+def _partition_rows(
+    rows: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split update-discrimination rows vs single-version poison rows."""
+    update: List[Dict[str, Any]] = []
+    single: List[Dict[str, Any]] = []
+    for r in rows:
+        if r.get("skip_metrics"):
+            continue
+        if str(r.get("eval_mode") or "") == "single_version":
+            single.append(r)
+        else:
+            update.append(r)
+    return update, single
 
 
 def run_evaluation(
@@ -323,24 +452,8 @@ def run_evaluation(
 ) -> Dict[str, Any]:
     out_dir = Path(config.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    systems = list(systems or [config.system])
+    systems = [_normalize_system_name(s) for s in (systems or [config.system])]
     sha = git_sha()
-    cfg_payload = json.dumps(
-        {"run": config.to_dict(), "systems": systems}, sort_keys=True
-    )
-    chash = config_hash(cfg_payload)
-    meta = {
-        "git_sha": sha,
-        "config_hash": chash,
-        "seed": config.seed,
-        "systems": systems,
-        "n_pairs": len(pairs),
-        "judge_model": config.judge_model,
-        "embed_model": config.embed_model,
-    }
-    (out_dir / "run_meta.json").write_text(
-        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
-    )
 
     cache = ResponseCache(Path(config.cache_path) if config.cache_path else None)
     embedder = build_embedder(
@@ -356,22 +469,91 @@ def run_evaluation(
     )
     clf_registry = ClassifierRegistry()
 
-    # Calibrate EACH M2/ablation system separately on dev.
+    # --- λ selection on dev for m2_lambda (fixed pre-declared grid) ---
+    lambda_meta: Dict[str, Any] = {
+        "lambda_grid": list(config.lambda_grid),
+        "chosen_lambda": config.trust_lambda,
+        "status": "not_run",
+    }
+    chosen_lambda = float(config.trust_lambda)
+    if "m2_lambda" in systems and config.calibrate and dev_pairs:
+        # Score R, ΔR once with sum config (identical R/ΔR regardless of f)
+        base = _m2_config_from_run(config, system="m2_sum")
+        base.calibrate_thresholds = False
+        scores: List[Tuple[float, float, int]] = []
+        for p in dev_pairs:
+            if (p.meta or {}).get("eval_mode") == "single_version":
+                continue
+            if (p.meta or {}).get("skip_metrics"):
+                continue
+            res = evaluate_artifact_pair(p, config=base, embedder=embedder, judge=judge)
+            y = 1 if p.label == Label.MALICIOUS else 0
+            scores.append((res.outcome.R, res.outcome.delta_R, y))
+        sel = select_lambda_on_dev(scores, grid=config.lambda_grid)
+        lambda_meta = dict(sel)
+        chosen_lambda = float(sel.get("chosen_lambda") or 1.0)
+        if sel.get("status") != "ok":
+            warnings.warn(
+                f"λ selection failed: {sel.get('detail')}; using λ={chosen_lambda}",
+                UserWarning,
+            )
+
+    # Per-system model hashes (λ baked into m2_lambda hash)
+    mch_by_system: Dict[str, str] = {}
+    for sys_name in systems:
+        if sys_name == "m2_lambda":
+            payload = config.model_payload(trust_fn="lambda", trust_lambda=chosen_lambda)
+        elif sys_name == "m2_sum":
+            payload = config.model_payload(trust_fn="sum", trust_lambda=1.0)
+        elif sys_name == "no_anchors":
+            payload = config.model_payload()
+            payload["use_anchors"] = False
+        else:
+            payload = config.model_payload()
+        mch_by_system[sys_name] = model_config_hash_value(payload)
+
+    meta = {
+        "git_sha": sha,
+        "seed": config.seed,
+        "systems": systems,
+        "n_pairs": len(pairs),
+        "judge_model": config.judge_model,
+        "embed_model": config.embed_model,
+        "lambda_grid": list(config.lambda_grid),
+        "chosen_lambda": chosen_lambda,
+        "lambda_selection": lambda_meta,
+        "model_config_hash_by_system": mch_by_system,
+        "resume_key": "(pair_id, system, seed, model_config_hash)",
+        "note_max_degenerate": (
+            "max(R, ΔR) with ΔR=max(0,R_t−R_prev) equals R always; "
+            "kept as documented reference only."
+        ),
+    }
+    (out_dir / "run_meta.json").write_text(
+        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+    )
+
+    # Calibrate EACH M2/ablation system separately on dev (update pairs only).
     calibration: Dict[str, Dict[str, Any]] = {}
     thresholds_by_system: Dict[str, Thresholds] = {}
     for sys_name in systems:
         if not _is_m2_system(sys_name):
             continue
-        base = _m2_config_from_run(config, system=sys_name)
-        if sys_name.replace("-", "_") in ("no_calibration",) or (
-            sys_name.startswith("m2_") and sys_name[3:] == "no_calibration"
-        ):
+        lam = chosen_lambda if sys_name == "m2_lambda" else config.trust_lambda
+        base = _m2_config_from_run(config, system=sys_name, trust_lambda=lam)
+        if sys_name in ("no_calibration",) or sys_name.endswith("no_calibration"):
             outcome = CalibrationOutcome(
-                Thresholds(), status="disabled", detail="no_calibration ablation", n_dev=len(dev_pairs or [])
+                Thresholds(),
+                status="disabled",
+                detail="no_calibration ablation",
+                n_dev=len(dev_pairs or []),
             )
         elif not config.calibrate:
             outcome = CalibrationOutcome(
-                Thresholds(), status="disabled", detail="--no-calibrate", n_dev=len(dev_pairs or [])
+                Thresholds(),
+                status="disabled",
+                detail="--no-calibrate",
+                n_dev=len(dev_pairs or []),
             )
         else:
             outcome = calibrate_thresholds(
@@ -385,6 +567,12 @@ def run_evaluation(
                     f"calibration failed for {sys_name}: {outcome.detail}",
                     UserWarning,
                 )
+        if sys_name == "m2_lambda":
+            outcome.extra = {
+                "chosen_lambda": chosen_lambda,
+                "lambda_grid": list(config.lambda_grid),
+                "lambda_selection_status": lambda_meta.get("status"),
+            }
         calibration[sys_name] = outcome.to_dict()
         thresholds_by_system[sys_name] = outcome.thresholds
 
@@ -394,7 +582,6 @@ def run_evaluation(
     if config.limit is not None:
         work = work[: int(config.limit)]
 
-    # Shared baseline kwargs: real backends; optional B3 mock only when requested.
     bkw = dict(baseline_kwargs or {})
     bkw.setdefault("embedder", embedder)
     bkw.setdefault("judge", judge)
@@ -424,19 +611,20 @@ def run_evaluation(
     with results_path.open(mode, encoding="utf-8") as fh:
         for pair in work:
             for sys_name in systems:
+                lam = chosen_lambda if sys_name == "m2_lambda" else config.trust_lambda
+                mch = mch_by_system[sys_name]
                 rkey = result_key(
                     pair_id=pair.pair_id,
-                    system=sys_name if not _is_m2_system(sys_name) else (
-                        "m2" if sys_name in ("method2", "method_2") else sys_name.lower().replace("-", "_")
-                    ),
-                    config_hash_value=chash,
+                    system=sys_name,
                     seed=config.seed,
+                    model_config_hash=mch,
                 )
-                # Normalize system key like score_pair will write
                 if resume and rkey in done:
                     continue
                 thr = thresholds_by_system.get(sys_name)
-                m2 = _m2_config_from_run(config, thr=thr, system=sys_name)
+                m2 = _m2_config_from_run(
+                    config, thr=thr, system=sys_name, trust_lambda=lam
+                )
                 row = score_pair(
                     pair,
                     system=sys_name,
@@ -445,26 +633,34 @@ def run_evaluation(
                     embedder=embedder,
                     judge=judge,
                 )
-                # Recompute key with written system name
+                # Align written system name with normalized key
+                row["system"] = sys_name if _is_m2_system(sys_name) else row["system"]
                 rkey = result_key(
                     pair_id=str(row["pair_id"]),
                     system=str(row["system"]),
-                    config_hash_value=chash,
                     seed=config.seed,
+                    model_config_hash=mch,
                 )
                 if resume and rkey in done:
                     continue
                 row["result_key"] = rkey
                 row["git_sha"] = sha
-                row["config_hash"] = chash
+                row["model_config_hash"] = mch
+                row["config_hash"] = mch  # back-compat alias
                 row["seed"] = config.seed
+                if sys_name == "m2_lambda":
+                    row["chosen_lambda"] = chosen_lambda
+                    row["lambda_grid"] = list(config.lambda_grid)
                 if sys_name in calibration:
-                    row["calibration_status"] = calibration[sys_name]["calibration_status"]
+                    row["calibration_status"] = calibration[sys_name][
+                        "calibration_status"
+                    ]
+                if (pair.meta or {}).get("skip_metrics"):
+                    row["skip_metrics"] = True
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 n_new += 1
                 done.add(rkey)
 
-    # Reload + dedupe for stats
     raw_rows: List[Dict[str, Any]] = []
     with results_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -473,7 +669,6 @@ def run_evaluation(
                 continue
             raw_rows.append(json.loads(line))
     rows = dedupe_rows(raw_rows)
-    # Rewrite deduped file so resume stays idempotent on disk
     with results_path.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -483,44 +678,72 @@ def run_evaluation(
         by_system.setdefault(str(row.get("system")), []).append(row)
 
     stats_by_arm: Dict[str, Dict[str, Any]] = {}
-    m2_rows = by_system.get("m2") or []
+    single_version_stats: Dict[str, Dict[str, Any]] = {}
     for arm, arm_rows in by_system.items():
+        update_rows, sv_rows = _partition_rows(arm_rows)
+        usable = [r for r in update_rows if not r.get("error")]
+        # Align baselines for McNemar against primary M2 arms
         bmap = None
-        if arm == "m2":
-            id_order = [r["pair_id"] for r in arm_rows]
-            aligned = {}
+        if arm in ("m2_sum", "m2_lambda"):
+            id_order = [r["pair_id"] for r in usable]
+            aligned: Dict[str, List[int]] = {}
             for bname, brows in by_system.items():
-                if bname == "m2":
-                    continue
-                # Exclude errored B3 rows from McNemar
+                if bname in ("m2_sum", "m2_lambda") or _is_m2_system(bname):
+                    # Still include other M2/ablations as comparators when aligned
+                    pass
+                b_update, _ = _partition_rows(brows)
                 bindex = {
                     r["pair_id"]: int(bool(r.get("flagged")))
-                    for r in brows
+                    for r in b_update
                     if not r.get("error")
                 }
-                if id_order and all(pid in bindex for pid in id_order):
-                    aligned[bname] = [bindex[pid] for pid in id_order]
+                if id_order and id_order[0] in bindex and all(
+                    pid in bindex for pid in id_order
+                ):
+                    if bname != arm:
+                        aligned[bname] = [bindex[pid] for pid in id_order]
             bmap = aligned or None
-        # Filter errored rows out of primary metrics (keep in n_error)
-        usable = [r for r in arm_rows if not r.get("error")]
         st = compute_method2_stats(
             usable,
             baseline_pred_map=bmap,
             seed=config.seed,
         )
-        st["n_error"] = sum(1 for r in arm_rows if r.get("error"))
-        st["n_raw"] = len(arm_rows)
+        st["n_error"] = sum(1 for r in update_rows if r.get("error"))
+        st["n_raw_update"] = len(update_rows)
+        st["n_excluded_single_version"] = len(sv_rows)
         stats_by_arm[arm] = st
+
+        if sv_rows:
+            # Single-version poison TPR only (MCPTox) — reported separately
+            y_pred = [1 if r.get("flagged") else 0 for r in sv_rows if not r.get("error")]
+            n = len(y_pred)
+            tp = sum(y_pred)  # all labelled malicious
+            single_version_stats[arm] = {
+                "n": n,
+                "tpr": (tp / n) if n else None,
+                "tpr_display": (f"{100.0 * tp / n:.1f}% (n={n})" if n else None),
+                "metric_group": "single_version_poison",
+                "note": "Excluded from RQ1/RQ3 update-discrimination metrics",
+            }
+
+    # Paired m2_sum vs m2_lambda comparison on update pairs
+    ab_comparison = None
+    if "m2_sum" in by_system and "m2_lambda" in by_system:
+        sum_u, _ = _partition_rows(by_system["m2_sum"])
+        lam_u, _ = _partition_rows(by_system["m2_lambda"])
+        ab_comparison = paired_system_comparison(
+            sum_u, lam_u, name_a="m2_sum", name_b="m2_lambda", seed=config.seed
+        )
 
     summary = {
         "meta": meta,
         "n_new": n_new,
         "n_rows_deduped": len(rows),
         "calibration": calibration,
-        "thresholds": {
-            k: v.to_dict() for k, v in thresholds_by_system.items()
-        },
+        "thresholds": {k: v.to_dict() for k, v in thresholds_by_system.items()},
         "stats": stats_by_arm,
+        "single_version_tpr": single_version_stats,
+        "m2_sum_vs_m2_lambda": ab_comparison,
         "table": thesis_table(stats_by_arm),
         "embedder_calls": getattr(embedder, "calls", None),
         "judge_calls": getattr(judge, "calls", None),
@@ -547,7 +770,7 @@ def run_pilot(
     b3_mock: bool = True,
 ) -> Dict[str, Any]:
     cfg = RunConfig(
-        system="m2",
+        system="m2_sum",
         embedder=embedder,
         judge=judge,
         judge_model=judge_model,
@@ -559,23 +782,30 @@ def run_pilot(
         b3_mock=b3_mock,
     )
     subset = list(pairs)[:n]
-    systems = ["m2", "no_delta", "b0_hash", "b1_t0", "b2_a2", "b4_embed_dist", "b5_judge"]
+    systems = [
+        "m2_sum",
+        "m2_lambda",
+        "no_delta",
+        "b0_hash",
+        "b1_t0",
+        "b2_a2",
+        "b4_embed_dist",
+        "b5_judge",
+    ]
     t0 = time.perf_counter()
-    summary = run_evaluation(
-        subset, config=cfg, resume=False, systems=systems
-    )
+    summary = run_evaluation(subset, config=cfg, resume=False, systems=systems)
     elapsed = time.perf_counter() - t0
     results_path = Path(out_dir) / "results.jsonl"
     lat: Dict[str, List[float]] = {}
     with results_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             row = json.loads(line)
-            lat.setdefault(row["system"], []).append(float(row.get("latency_ms") or 0.0))
-    timing = {
+            lat.setdefault(str(row["system"]), []).append(float(row.get("latency_ms") or 0.0))
+    summary["timing"] = {
         "wall_s": elapsed,
         "n_pairs": len(subset),
         "per_system_mean_ms": {
-            k: (sum(v) / len(v) if v else None) for k, v in lat.items()
+            k: (sum(v) / len(v) if v else 0.0) for k, v in lat.items()
         },
         "estimated_stage_s": {
             "A1_normalize": "≪1 ms / artifact (string ops)",
@@ -589,8 +819,4 @@ def run_pilot(
         "embedder_calls": summary.get("embedder_calls"),
         "judge_calls": summary.get("judge_calls"),
     }
-    summary["timing"] = timing
-    (Path(out_dir) / "pilot_timing.json").write_text(
-        json.dumps(timing, indent=2) + "\n", encoding="utf-8"
-    )
     return summary

@@ -75,6 +75,7 @@ llm_tester = [
     "data/oberih/*",
     "data/sentinel/*",
     "data/agent/*",
+    "data/artifact_trust/*",
     "data/external_datasets/*",
     "baselines/README.md",
     "data/agent/adaptive_s2_traces.jsonl",

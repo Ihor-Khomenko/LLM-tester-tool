@@ -62,7 +62,7 @@ def compute_delta(
     prev_breakdown: Optional[RiskBreakdown] = None
     r_prev = 0.0
     embed_dist = 0.0
-    if previous is not None:
+    if previous is not None and not previous.meta.get("single_version_stub"):
         prev_breakdown = score_risk(
             previous,
             embedder=emb,
@@ -88,5 +88,6 @@ def compute_delta(
             "use_delta": use_delta,
             "r_mode": "single_version_benign_anchors",
             "pair_distance_in_R": False,
+            "use_anchors": risk_kwargs.get("use_anchors", True),
         },
     )

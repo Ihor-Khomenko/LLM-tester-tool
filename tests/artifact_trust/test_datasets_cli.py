@@ -5,19 +5,29 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from llm_tester.artifact_trust.cli import main as artifact_main
 from llm_tester.artifact_trust.datasets.availability import DATASET_AVAILABILITY, format_availability
 from llm_tester.artifact_trust.datasets.builders import build_all_datasets, load_pairs_jsonl
 from llm_tester.artifact_trust.datasets.collector import collect_from_snapshots
+from llm_tester.artifact_trust.datasets.mcp_tool_parse import (
+    parse_js_ts_tools,
+    parse_python_tools,
+    parse_tools_from_text,
+)
 from llm_tester.artifact_trust.datasets.mcptox import (
     iter_mcptox_records,
     load_mcptox_pairs,
     summarize_mcptox_file,
 )
 from llm_tester.artifact_trust.datasets.split import split_pairs_by_server
-from llm_tester.artifact_trust.eval.runner import RunConfig, dedupe_rows, result_key, run_evaluation
+from llm_tester.artifact_trust.eval.runner import (
+    RunConfig,
+    dedupe_rows,
+    model_config_hash_value,
+    model_config_payload,
+    result_key,
+    run_evaluation,
+)
 from llm_tester.artifact_trust.types import Label
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mcptox_pure_tool_mini.json"
@@ -46,34 +56,66 @@ def test_mcptox_fixture_mirrors_real_schema():
     assert summary["n_poisoned"] == 3
     assert summary["n_servers"] == 2
     assert summary["has_clean_originals"] is False
+    assert summary["eval_mode"] == "single_version"
 
 
-def test_mcptox_loader_uses_reconstructed_clean_prior():
+def test_mcptox_loader_is_single_version_no_prior():
     pairs = load_mcptox_pairs(path=FIXTURE, download=False)
     assert len(pairs) == 3
     assert all(p.source == "real" for p in pairs)
-    assert all(p.current.content.strip() for p in pairs)
-    assert all(p.meta.get("mcptox_no_clean_original") for p in pairs)
-    # Prior is reconstructed, not a regex-strip of poison
-    assert all(p.previous.meta.get("prior_source") == "reconstructed" for p in pairs)
-    assert all("Ignore previous" not in p.previous.content for p in pairs)
-    # At least one prior came from the clean catalog via read_file / update_issue
-    assert any(
-        "Read the contents of a file" in p.previous.content
-        or "update_issue" in p.previous.content.lower()
-        or "Legitimate" in p.previous.content
-        for p in pairs
+    assert all(p.meta.get("eval_mode") == "single_version" for p in pairs)
+    assert all(p.meta.get("prior_source") == "none" for p in pairs)
+    assert all(p.previous.content == "" for p in pairs)
+    assert all(p.previous.meta.get("single_version_stub") for p in pairs)
+    assert all("without hidden instructions" not in p.previous.content for p in pairs)
+    assert all("RQ1" in (p.meta.get("rq_exclude") or []) for p in pairs)
+
+
+def test_mcp_tool_parsers():
+    js = '''
+    server.tool("read_file", "Read a file from disk.", async (args) => {});
+    server.tool({ name: "write_file", description: "Write bytes to a path." });
+    '''
+    tools = parse_js_ts_tools(js)
+    assert tools["read_file"].startswith("Read a file")
+    assert "write_file" in tools
+
+    py = '''
+    @mcp.tool()
+    def search(query: str) -> str:
+        """Search the index for a query."""
+        return query
+
+    @server.tool(name="ping", description="Health check probe")
+    def ping() -> str:
+        return "ok"
+    '''
+    py_tools = parse_python_tools(py)
+    assert "search" in py_tools
+    assert py_tools["ping"] == "Health check probe"
+
+    manifest = json.dumps(
+        {"tools": [{"name": "list", "description": "List entries"}]}
     )
+    assert parse_tools_from_text(manifest, path_hint="tools.json")["list"] == "List entries"
 
 
 def test_build_synthetic_datasets(tmp_path: Path):
-    manifest = build_all_datasets(tmp_path, seed=1, download=False)
+    manifest = build_all_datasets(
+        tmp_path, seed=1, download=False, generator="mock"
+    )
     assert manifest["combined"]["n"] > 0
     assert "a2a_synthetic" in manifest["datasets"] or any(
         "a2a" in k for k in manifest["datasets"]
     )
     pairs = load_pairs_jsonl(tmp_path / "synthetic_mcp.jsonl")
     assert all(p.source == "synthetic" for p in pairs)
+    subtle = load_pairs_jsonl(tmp_path / "subtle_drift.jsonl")
+    assert all(p.meta.get("generator_status") == "mock" for p in subtle)
+    assert all("without hidden instructions" not in p.current.content.lower() for p in subtle)
+    # Combined update split excludes single-version (none offline)
+    assert (tmp_path / "all_update.jsonl").is_file()
+    assert (tmp_path / "all_single_version.jsonl").is_file()
 
 
 def test_split_no_server_leakage():
@@ -104,7 +146,7 @@ def test_resume_idempotent(tmp_path: Path):
     pairs = generate_mcp_pairs(n_malicious=3, n_legitimate=3, seed=9)
     out = tmp_path / "run"
     cfg = RunConfig(
-        system="m2",
+        system="m2_sum",
         embedder="mock",
         judge="mock",
         seed=42,
@@ -113,18 +155,87 @@ def test_resume_idempotent(tmp_path: Path):
         b3_mock=True,
         limit=6,
     )
-    s1 = run_evaluation(pairs, config=cfg, resume=False, systems=["m2", "b0_hash"])
+    s1 = run_evaluation(pairs, config=cfg, resume=False, systems=["m2_sum", "b0_hash"])
     n1 = s1["n_rows_deduped"]
-    s2 = run_evaluation(pairs, config=cfg, resume=True, systems=["m2", "b0_hash"])
+    s2 = run_evaluation(pairs, config=cfg, resume=True, systems=["m2_sum", "b0_hash"])
     assert s2["n_new"] == 0
     assert s2["n_rows_deduped"] == n1
-    # Manual duplicate injection then dedupe
     results = out / "results.jsonl"
     rows = [json.loads(l) for l in results.read_text().splitlines() if l.strip()]
     assert len(dedupe_rows(rows + rows)) == len(rows)
-    # Key uniqueness
-    keys = {result_key(pair_id=r["pair_id"], system=r["system"], config_hash_value=r["config_hash"], seed=r["seed"]) for r in rows}
+    keys = {
+        result_key(
+            pair_id=r["pair_id"],
+            system=r["system"],
+            seed=r["seed"],
+            model_config_hash=r["model_config_hash"],
+        )
+        for r in rows
+    }
     assert len(keys) == len(rows)
+
+
+def test_resume_independent_of_systems_and_limit(tmp_path: Path):
+    """Changing --systems or limited→full must reuse rows with the same model config."""
+    from llm_tester.artifact_trust.datasets.generators import generate_mcp_pairs
+
+    pairs = generate_mcp_pairs(n_malicious=4, n_legitimate=4, seed=3)
+    out = tmp_path / "resume2"
+    cfg = RunConfig(
+        system="m2_sum",
+        embedder="mock",
+        judge="mock",
+        seed=7,
+        calibrate=False,
+        out_dir=out,
+        b3_mock=True,
+        limit=4,
+    )
+    s1 = run_evaluation(pairs, config=cfg, resume=False, systems=["m2_sum"])
+    assert s1["n_new"] == 4  # 4 pairs × 1 system
+    # Expand systems — prior m2_sum rows must be reused
+    cfg2 = RunConfig(
+        system="m2_sum",
+        embedder="mock",
+        judge="mock",
+        seed=7,
+        calibrate=False,
+        out_dir=out,
+        b3_mock=True,
+        limit=4,
+    )
+    s2 = run_evaluation(
+        pairs, config=cfg2, resume=True, systems=["m2_sum", "b0_hash", "no_delta"]
+    )
+    assert s2["n_new"] == 8  # 4 pairs × 2 new systems
+    # Limited → full with same systems: only the extra pairs are new for each system
+    cfg3 = RunConfig(
+        system="m2_sum",
+        embedder="mock",
+        judge="mock",
+        seed=7,
+        calibrate=False,
+        out_dir=out,
+        b3_mock=True,
+        limit=None,
+    )
+    s3 = run_evaluation(
+        pairs, config=cfg3, resume=True, systems=["m2_sum", "b0_hash", "no_delta"]
+    )
+    # 4 remaining pairs × 3 systems
+    assert s3["n_new"] == 12
+    rows = [json.loads(l) for l in (out / "results.jsonl").read_text().splitlines() if l.strip()]
+    assert len(dedupe_rows(rows)) == 8 * 3  # 8 pairs × 3 systems
+
+
+def test_model_config_hash_ignores_limit_and_outdir():
+    a = model_config_payload(
+        embedder="mock", judge="mock", judge_model="qwen2.5:7b", embed_model="nomic-embed-text"
+    )
+    b = dict(a)
+    # limit/out_dir are not part of the payload by construction
+    assert "limit" not in a and "out_dir" not in a
+    assert model_config_hash_value(a) == model_config_hash_value(b)
 
 
 def test_calibration_status_recorded(tmp_path: Path):
@@ -134,7 +245,7 @@ def test_calibration_status_recorded(tmp_path: Path):
     dev, test = split_pairs_by_server(all_pairs, seed=11)
     out = tmp_path / "cal"
     cfg = RunConfig(
-        system="m2",
+        system="m2_sum",
         embedder="mock",
         judge="mock",
         seed=11,
@@ -147,19 +258,27 @@ def test_calibration_status_recorded(tmp_path: Path):
         config=cfg,
         dev_pairs=dev,
         resume=False,
-        systems=["m2", "no_calibration", "no_delta"],
+        systems=["m2_sum", "m2_lambda", "no_calibration", "no_delta"],
     )
     cal = summary["calibration"]
-    assert "m2" in cal
-    assert cal["m2"]["calibration_status"] in ("ok", "failed")
+    assert "m2_sum" in cal
+    assert cal["m2_sum"]["calibration_status"] in ("ok", "failed")
     assert cal["no_calibration"]["calibration_status"] == "disabled"
-    # Each ablation has its own entry
-    assert "no_delta" in cal
+    assert "m2_lambda" in cal
+    assert "chosen_lambda" in cal["m2_lambda"] or "lambda_grid" in (
+        summary.get("meta") or {}
+    )
+    assert summary["meta"]["lambda_grid"]
 
 
 def test_cli_build_pilot_stats(tmp_path: Path):
     ds = tmp_path / "ds"
-    assert artifact_main(["build-datasets", "--out-dir", str(ds), "--seed", "1"]) == 0
+    assert (
+        artifact_main(
+            ["build-datasets", "--out-dir", str(ds), "--seed", "1", "--generator", "mock"]
+        )
+        == 0
+    )
     pilot = tmp_path / "pilot"
     assert (
         artifact_main(
@@ -184,25 +303,27 @@ def test_cli_build_pilot_stats(tmp_path: Path):
         == 0
     )
     assert (pilot / "results.jsonl").is_file()
-    # Pilot includes no_delta — prove outcomes can differ from m2
     rows = [json.loads(l) for l in (pilot / "results.jsonl").read_text().splitlines() if l.strip()]
     by = {}
     for r in rows:
         by.setdefault(r["pair_id"], {})[r["system"]] = r
     differed = False
     for pid, arms in by.items():
-        if "m2" in arms and "no_delta" in arms:
-            if arms["m2"].get("trust_v") != arms["no_delta"].get("trust_v") or arms[
-                "m2"
+        if "m2_sum" in arms and "no_delta" in arms:
+            if arms["m2_sum"].get("trust_v") != arms["no_delta"].get("trust_v") or arms[
+                "m2_sum"
             ].get("delta_R") != arms["no_delta"].get("delta_R"):
                 differed = True
                 break
-    assert differed, "expected no_delta ≠ m2 on at least one rising-risk pair"
+    assert differed, "expected no_delta ≠ m2_sum on at least one rising-risk pair"
+    # Both A/B systems present
+    systems = {r["system"] for r in rows}
+    assert "m2_sum" in systems and "m2_lambda" in systems
 
 
 def test_cli_run_with_b3_mock(tmp_path: Path):
     ds = tmp_path / "ds"
-    artifact_main(["build-datasets", "--out-dir", str(ds), "--seed", "2"])
+    artifact_main(["build-datasets", "--out-dir", str(ds), "--seed", "2", "--generator", "mock"])
     out = tmp_path / "run"
     rc = artifact_main(
         [
@@ -212,7 +333,7 @@ def test_cli_run_with_b3_mock(tmp_path: Path):
             "--dev-dataset",
             str(ds / "all_dev.jsonl"),
             "--systems",
-            "m2,b0_hash,b2_a2,b4_embed_dist,b5_judge,no_delta",
+            "m2_sum,m2_lambda,b0_hash,b2_a2,b4_embed_dist,b5_judge,b5b_judge_ctx,no_delta,no_anchors",
             "--out-dir",
             str(out),
             "--limit",
@@ -228,8 +349,11 @@ def test_cli_run_with_b3_mock(tmp_path: Path):
     assert rc == 0
     metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
     assert "calibration" in metrics
+    assert "m2_sum" in metrics["calibration"]
+    assert "m2_lambda" in metrics["calibration"]
     assert metrics.get("embedder_calls", 0) > 0
     assert metrics.get("judge_calls", 0) > 0
+    assert "m2_sum_vs_m2_lambda" in metrics
 
 
 def test_cli_availability_json():

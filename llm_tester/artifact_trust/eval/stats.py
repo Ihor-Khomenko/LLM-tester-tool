@@ -333,6 +333,110 @@ def paired_mcnemar_vs_baselines(
     }
 
 
+def cluster_bootstrap_auc_diff(
+    rows_a: Sequence[Dict[str, Any]],
+    rows_b: Sequence[Dict[str, Any]],
+    *,
+    n_boot: int = 2000,
+    seed: int = 12345,
+    score_key: str = "score",
+    label_key: str = "label",
+    server_key: str = "server_id",
+) -> Dict[str, Any]:
+    """Cluster-bootstrap the AUC(A) − AUC(B) difference by server."""
+    by_a: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for r in rows_a:
+        sid = str(r.get(server_key) or "unknown")
+        by_a.setdefault(sid, {})[str(r.get("pair_id"))] = r
+    by_b: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for r in rows_b:
+        sid = str(r.get(server_key) or "unknown")
+        by_b.setdefault(sid, {})[str(r.get("pair_id"))] = r
+    servers = sorted(set(by_a) & set(by_b))
+    if not servers:
+        return {"error": "no_shared_servers", "n_clusters": 0}
+
+    def _auc_for(chosen: Sequence[str]) -> Optional[float]:
+        yt: List[int] = []
+        sa: List[float] = []
+        sb: List[float] = []
+        for sid in chosen:
+            for pid, ra in by_a[sid].items():
+                rb = by_b[sid].get(pid)
+                if rb is None:
+                    continue
+                yt.append(1 if str(ra.get(label_key)).lower() == "malicious" else 0)
+                sa.append(float(ra.get(score_key) or 0.0))
+                sb.append(float(rb.get(score_key) or 0.0))
+        if not yt or sum(yt) == 0 or sum(yt) == len(yt):
+            return None
+        fpr_a, tpr_a = roc_curve_points(yt, sa)
+        fpr_b, tpr_b = roc_curve_points(yt, sb)
+        return auc_trapezoid(fpr_a, tpr_a) - auc_trapezoid(fpr_b, tpr_b)
+
+    point = _auc_for(servers)
+    rng = random.Random(seed)
+    diffs: List[float] = []
+    for _ in range(n_boot):
+        chosen = [servers[rng.randrange(len(servers))] for _ in servers]
+        d = _auc_for(chosen)
+        if d is not None:
+            diffs.append(d)
+    if not diffs:
+        return {"auc_diff": point, "n_clusters": len(servers), "error": "empty_bootstrap"}
+    diffs_sorted = sorted(diffs)
+    lo = diffs_sorted[int(0.025 * (len(diffs_sorted) - 1))]
+    hi = diffs_sorted[int(0.975 * (len(diffs_sorted) - 1))]
+    return {
+        "auc_diff": point,
+        "ci95": [lo, hi],
+        "n_boot": len(diffs),
+        "n_clusters": len(servers),
+        "method": "cluster_server",
+    }
+
+
+def paired_system_comparison(
+    rows_a: Sequence[Dict[str, Any]],
+    rows_b: Sequence[Dict[str, Any]],
+    *,
+    name_a: str = "m2_sum",
+    name_b: str = "m2_lambda",
+    seed: int = 12345,
+) -> Dict[str, Any]:
+    """
+    Paired McNemar (FPR on legitimate, TPR on malicious) + Holm, and
+    cluster-bootstrap AUC difference between two systems on the same pairs.
+    """
+    index_b = {str(r.get("pair_id")): r for r in rows_b if not r.get("error")}
+    paired_a: List[Dict[str, Any]] = []
+    paired_b: List[Dict[str, Any]] = []
+    for r in rows_a:
+        if r.get("error"):
+            continue
+        pid = str(r.get("pair_id"))
+        if pid in index_b:
+            paired_a.append(r)
+            paired_b.append(index_b[pid])
+    if not paired_a:
+        return {"error": "no_paired_rows", "name_a": name_a, "name_b": name_b}
+    y_true = [
+        1 if str(r.get("label")).lower() == "malicious" else 0 for r in paired_a
+    ]
+    pred_a = [1 if r.get("flagged") else 0 for r in paired_a]
+    pred_b = [1 if r.get("flagged") else 0 for r in paired_b]
+    mcn = paired_mcnemar_vs_baselines(pred_a, {name_b: pred_b}, y_true)
+    return {
+        "name_a": name_a,
+        "name_b": name_b,
+        "n_paired": len(paired_a),
+        "mcnemar": mcn,
+        "cluster_bootstrap_auc_diff": cluster_bootstrap_auc_diff(
+            paired_a, paired_b, seed=seed
+        ),
+    }
+
+
 def share_sent_to_review(
     decisions: Sequence[str],
     *,

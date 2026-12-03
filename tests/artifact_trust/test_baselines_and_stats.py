@@ -10,6 +10,7 @@ from llm_tester.artifact_trust.baselines import (
     b3_single_version_classifier,
     b4_embedding_distance,
     b5_llm_judge,
+    b5b_judge_with_previous_context,
 )
 from llm_tester.artifact_trust.datasets.generators import generate_mcp_pairs
 from llm_tester.artifact_trust.embeddings import MockEmbedder
@@ -94,7 +95,14 @@ def test_b4_b5_use_injected_backends():
     b5 = b5_llm_judge(mal, judge=jdg)
     assert jdg.calls >= 1
     assert b5.flagged
+    assert b5.details.get("mode") == "single_version"
     assert b5_llm_judge(leg, judge=MockJudge()).score < b5.score
+    # B5b is the separate previous-context baseline
+    jdg2 = MockJudge()
+    b5b = b5b_judge_with_previous_context(mal, judge=jdg2)
+    assert b5b.name == "b5b_judge_ctx"
+    assert b5b.details.get("mode") == "with_previous_context"
+    assert jdg2.calls >= 1
 
 
 def test_stats_auc_cluster_and_mcnemar_splits():

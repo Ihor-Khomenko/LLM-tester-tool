@@ -6,14 +6,21 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 
-from llm_tester.artifact_trust.baselines import DEFAULT_BASELINES
+from llm_tester.artifact_trust.a5_trust import DEFAULT_LAMBDA_GRID
 from llm_tester.artifact_trust.datasets.availability import format_availability
 from llm_tester.artifact_trust.datasets.builders import build_all_datasets, load_pairs_jsonl
+from llm_tester.artifact_trust.datasets.collector import DEFAULT_REPOS_CONFIG
 from llm_tester.artifact_trust.embeddings import DEFAULT_EMBED_MODEL
 from llm_tester.artifact_trust.eval.figures import generate_method2_figures
-from llm_tester.artifact_trust.eval.runner import ABLATIONS, RunConfig, run_evaluation, run_pilot
+from llm_tester.artifact_trust.eval.runner import (
+    ABLATIONS,
+    PRIMARY_M2_SYSTEMS,
+    RunConfig,
+    run_evaluation,
+    run_pilot,
+)
 from llm_tester.artifact_trust.eval.stats import compute_method2_stats, thesis_table
 from llm_tester.artifact_trust.judge import DEFAULT_JUDGE_MODEL, KNOWN_JUDGE_MODELS
 
@@ -44,6 +51,22 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
             f"known: {', '.join(KNOWN_JUDGE_MODELS)})"
         ),
     )
+    p.add_argument(
+        "--trust-fn",
+        default="sum",
+        help="Trust function for generic m2 path: sum|lambda|mean|product|k_delta (max=degenerate ref)",
+    )
+    p.add_argument(
+        "--trust-lambda",
+        type=float,
+        default=1.0,
+        help="λ for f_lambda when not selecting on dev",
+    )
+    p.add_argument(
+        "--no-anchors",
+        action="store_true",
+        help="Disable benign anchors in R (embed channel off)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,16 +85,47 @@ def build_parser() -> argparse.ArgumentParser:
     bd.add_argument(
         "--download",
         action="store_true",
-        help="Fetch MCPTox / SecCARD / Do-Not-Mention at runtime (not for CI)",
+        help="Fetch MCPTox / SecCARD / Do-Not-Mention + run benign git-tag collector",
     )
+    bd.add_argument(
+        "--collect-benign",
+        action="store_true",
+        help="Collect real legitimate MCP description changes across pinned git tags",
+    )
+    bd.add_argument(
+        "--repos-config",
+        type=Path,
+        default=DEFAULT_REPOS_CONFIG,
+        help="Pinned repo/tag config for benign collector",
+    )
+    bd.add_argument("--repo-ids", default=None, help="Comma-separated repo ids to collect")
     bd.add_argument("--limit", type=int, default=None)
     bd.add_argument("--no-synthetic", action="store_true")
+    bd.add_argument(
+        "--generator",
+        choices=["mock", "ollama"],
+        default="mock",
+        help="Subtle-drift generator (mock=CI only; ollama never silent-falls-back)",
+    )
+    bd.add_argument(
+        "--gen-model",
+        default=os.environ.get("ARTIFACT_TRUST_GEN_MODEL", "qwen2.5:7b"),
+        help="Ollama model for subtle-drift generation",
+    )
+    bd.add_argument("--subtle-n", type=int, default=None, help="Number of subtle-drift seeds")
 
     run = sub.add_parser("run", help="Run system/baseline/ablation × dataset")
     run.add_argument("--dataset", type=Path, required=True)
     run.add_argument("--dev-dataset", type=Path, default=None)
-    run.add_argument("--system", default="m2")
-    run.add_argument("--systems", default=None)
+    run.add_argument("--system", default="m2_sum")
+    run.add_argument(
+        "--systems",
+        default=None,
+        help=(
+            "Comma-separated systems. Primary A/B: m2_sum,m2_lambda. "
+            f"Ablations: {','.join(ABLATIONS)}. Baselines: b0_hash,…,b5_judge,b5b_judge_ctx."
+        ),
+    )
     run.add_argument("--out-dir", type=Path, default=Path("runs/artifact_eval"))
     _add_model_args(run)
     run.add_argument("--seed", type=int, default=12345)
@@ -82,14 +136,18 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--b3-mock",
         action="store_true",
-        help="Inject keyword mock for B3 classifiers (CI/offline). Without this, "
-        "B3 loads HF models once and records error if unavailable (never counted as allow).",
+        help="Inject keyword mock for B3 classifiers (CI/offline).",
     )
     run.add_argument(
         "--cache-path",
         type=Path,
         default=None,
         help="Optional JSONL response cache for embedder/judge",
+    )
+    run.add_argument(
+        "--lambda-grid",
+        default=",".join(str(x) for x in DEFAULT_LAMBDA_GRID),
+        help="Pre-declared λ grid for m2_lambda (comma-separated)",
     )
 
     pilot = sub.add_parser("pilot", help="Time ~20 artifacts (mock or Ollama)")
@@ -118,12 +176,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_build_datasets(args: argparse.Namespace) -> int:
+    repo_ids = None
+    if getattr(args, "repo_ids", None):
+        repo_ids = [s.strip() for s in str(args.repo_ids).split(",") if s.strip()]
     manifest = build_all_datasets(
         args.out_dir,
         seed=args.seed,
         download=bool(args.download),
         include_synthetic=not bool(args.no_synthetic),
         limit_per_source=args.limit,
+        collect_benign=bool(getattr(args, "collect_benign", False)),
+        repos_config=getattr(args, "repos_config", None),
+        repo_ids=repo_ids,
+        generator=str(getattr(args, "generator", "mock")),
+        gen_model=str(getattr(args, "gen_model", "qwen2.5:7b")),
+        subtle_n=getattr(args, "subtle_n", None),
     )
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
     return 0
@@ -131,23 +198,36 @@ def cmd_build_datasets(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     pairs = load_pairs_jsonl(args.dataset)
+    # Default: exclude single-version poison from update runs unless dataset is that file
+    if "single_version" not in Path(args.dataset).name:
+        pairs = [
+            p
+            for p in pairs
+            if (p.meta or {}).get("eval_mode") != "single_version"
+        ]
     dev_path = args.dev_dataset
     if dev_path is None:
         cand = Path(args.dataset).with_name("all_dev.jsonl")
         if cand.is_file():
             dev_path = cand
     dev_pairs = load_pairs_jsonl(dev_path) if dev_path else []
+    if dev_pairs:
+        dev_pairs = [
+            p
+            for p in dev_pairs
+            if (p.meta or {}).get("eval_mode") != "single_version"
+        ]
 
     if args.systems:
         systems = [s.strip() for s in args.systems.split(",") if s.strip()]
     else:
         systems = [args.system]
 
-    # Auto-enable B3 mock in offline CI when HF offline and user did not ask otherwise
-    b3_mock = bool(args.b3_mock)
-    if not b3_mock and os.environ.get("HF_HUB_OFFLINE") == "1":
-        # Still do not inject silently — leave B3 to error unless --b3-mock
-        pass
+    grid = tuple(
+        float(x.strip())
+        for x in str(args.lambda_grid).split(",")
+        if x.strip()
+    ) or DEFAULT_LAMBDA_GRID
 
     cfg = RunConfig(
         system=systems[0],
@@ -161,7 +241,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         calibrate=not bool(args.no_calibrate),
         out_dir=Path(args.out_dir),
         cache_path=str(args.cache_path) if args.cache_path else None,
-        b3_mock=b3_mock,
+        b3_mock=bool(args.b3_mock),
+        trust_fn=str(args.trust_fn),
+        trust_lambda=float(args.trust_lambda),
+        use_anchors=not bool(args.no_anchors),
+        lambda_grid=grid,
     )
     summary = run_evaluation(
         pairs,
@@ -190,10 +274,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(
         json.dumps(
             {
-                "meta": summary.get("meta"),
+                "meta": {
+                    k: summary.get("meta", {}).get(k)
+                    for k in (
+                        "systems",
+                        "chosen_lambda",
+                        "lambda_grid",
+                        "model_config_hash_by_system",
+                        "resume_key",
+                    )
+                },
                 "n_new": summary.get("n_new"),
                 "n_rows_deduped": summary.get("n_rows_deduped"),
                 "calibration": summary.get("calibration"),
+                "single_version_tpr": summary.get("single_version_tpr"),
+                "m2_sum_vs_m2_lambda": summary.get("m2_sum_vs_m2_lambda"),
                 "embedder_calls": summary.get("embedder_calls"),
                 "judge_calls": summary.get("judge_calls"),
             },
@@ -248,7 +343,14 @@ def cmd_stats(args: argparse.Namespace) -> int:
     for row in rows:
         by_arm.setdefault(str(row.get("system")), []).append(row)
     stats = {
-        arm: compute_method2_stats([r for r in rows_ if not r.get("error")], seed=args.seed)
+        arm: compute_method2_stats(
+            [
+                r
+                for r in rows_
+                if not r.get("error") and r.get("eval_mode") != "single_version"
+            ],
+            seed=args.seed,
+        )
         for arm, rows_ in by_arm.items()
     }
     table = thesis_table(stats)

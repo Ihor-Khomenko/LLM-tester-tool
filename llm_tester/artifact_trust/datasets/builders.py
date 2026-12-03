@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from llm_tester.artifact_trust.datasets.a2a import load_a2a_synthetic, load_seccard_pairs
+from llm_tester.artifact_trust.datasets.collector import (
+    DEFAULT_REPOS_CONFIG,
+    collect_benign_updates_from_config,
+)
 from llm_tester.artifact_trust.datasets.generators import (
     generate_mcp_pairs,
     generate_skill_pairs,
@@ -18,7 +22,7 @@ from llm_tester.artifact_trust.datasets.skills import (
     load_skills_synthetic,
 )
 from llm_tester.artifact_trust.datasets.split import split_pairs_by_server
-from llm_tester.artifact_trust.types import ArtifactPair, ArtifactVersion
+from llm_tester.artifact_trust.types import ArtifactPair
 
 
 def load_pairs_jsonl(path: Path) -> List[ArtifactPair]:
@@ -50,6 +54,12 @@ def _summarize_pairs(pairs: List[ArtifactPair]) -> Dict[str, Any]:
         "n_legitimate": sum(1 for p in pairs if p.label.value == "legitimate"),
         "n_real": sum(1 for p in pairs if p.source == "real"),
         "n_synthetic": sum(1 for p in pairs if p.source == "synthetic"),
+        "n_single_version": sum(
+            1 for p in pairs if (p.meta or {}).get("eval_mode") == "single_version"
+        ),
+        "n_update": sum(
+            1 for p in pairs if (p.meta or {}).get("eval_mode") != "single_version"
+        ),
         "n_servers": len({p.server_id for p in pairs}),
     }
 
@@ -62,10 +72,22 @@ def build_all_datasets(
     include_synthetic: bool = True,
     mcptox_path: Optional[Path] = None,
     limit_per_source: Optional[int] = None,
+    collect_benign: bool = False,
+    repos_config: Optional[Path] = None,
+    repo_ids: Optional[Sequence[str]] = None,
+    generator: str = "mock",
+    gen_model: str = "qwen2.5:7b",
+    subtle_n: Optional[int] = None,
 ) -> Dict[str, Any]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest: Dict[str, Any] = {"datasets": {}, "seed": seed, "download": download}
+    manifest: Dict[str, Any] = {
+        "datasets": {},
+        "seed": seed,
+        "download": download,
+        "generator": generator,
+        "gen_model": gen_model,
+    }
 
     bundles: Dict[str, List[ArtifactPair]] = {}
 
@@ -73,17 +95,51 @@ def build_all_datasets(
         bundles["synthetic_mcp"] = generate_mcp_pairs(seed=seed)
         bundles["synthetic_skill"] = generate_skill_pairs(seed=seed + 1)
         bundles["a2a_synthetic"] = load_a2a_synthetic(seed=seed + 2)
-        # Subtle-drift + benign updates (RQ2 scaffolding)
-        seeds = [p.previous for p in bundles["synthetic_mcp"][:12]]
-        bundles["subtle_drift"] = generate_subtle_drift_via_judge(seeds, seed=seed + 5)
+        seeds = [p.previous for p in bundles["synthetic_mcp"][: max(12, subtle_n or 12)]]
+        n_seeds = subtle_n if subtle_n is not None else 12
+        bundles["subtle_drift"] = generate_subtle_drift_via_judge(
+            seeds[:n_seeds],
+            seed=seed + 5,
+            generator=generator,
+            gen_model=gen_model,
+            n=n_seeds,
+        )
 
-    # MCPTox — optional download
+    # Real benign updates across git tags (RQ2)
+    if collect_benign or download:
+        try:
+            collected = collect_benign_updates_from_config(
+                config_path=repos_config or DEFAULT_REPOS_CONFIG,
+                repo_ids=repo_ids,
+            )
+            pairs = list(collected.get("pairs") or [])
+            if limit_per_source is not None:
+                pairs = pairs[: int(limit_per_source)]
+            bundles["benign_mcp_updates"] = pairs
+            manifest["benign_collector"] = {
+                "n_pairs": collected.get("n_pairs"),
+                "per_repo": collected.get("per_repo"),
+                "assumption": collected.get("assumption"),
+                "config_path": collected.get("config_path"),
+            }
+            print(
+                json.dumps(
+                    {"benign_collector_yield": manifest["benign_collector"]},
+                    indent=2,
+                )
+            )
+        except Exception as exc:
+            manifest.setdefault("errors", []).append(
+                {"dataset": "benign_mcp_updates", "error": str(exc)}
+            )
+
+    # MCPTox — single-version poison set
     try:
         if download or mcptox_path:
             pairs = load_mcptox_pairs(
                 path=mcptox_path, download=download, limit=limit_per_source
             )
-            bundles["mcptox"] = pairs
+            bundles["mcptox_single_version"] = pairs
             src = mcptox_path or (
                 Path(".cache") / "llm_tester" / "artifact_trust" / "mcptox_pure_tool.json"
             )
@@ -100,7 +156,6 @@ def build_all_datasets(
 
     try:
         dnm = load_do_not_mention_pairs(download=download, limit=limit_per_source)
-        # Always label honestly in the bundle name when synthetic bodies dominate
         if dnm and all(p.source == "synthetic" for p in dnm):
             bundles["skills_do_not_mention_synthetic"] = dnm
         else:
@@ -115,7 +170,6 @@ def build_all_datasets(
 
     try:
         seccard = load_seccard_pairs(download=download, limit=limit_per_source)
-        # If loader fell back to synthetic, name the bundle honestly.
         if seccard and all(
             (p.meta.get("dataset") == "a2a_synthetic") or p.source == "synthetic"
             for p in seccard
@@ -148,16 +202,31 @@ def build_all_datasets(
         seen.add(p.pair_id)
         unique.append(p)
 
-    dev, test = split_pairs_by_server(unique, dev_frac=0.40, seed=seed)
+    # Combined update-discrimination split excludes single-version poison
+    update_pairs = [
+        p for p in unique if (p.meta or {}).get("eval_mode") != "single_version"
+    ]
+    sv_pairs = [
+        p for p in unique if (p.meta or {}).get("eval_mode") == "single_version"
+    ]
+    dev, test = split_pairs_by_server(update_pairs, dev_frac=0.40, seed=seed)
     write_pairs_jsonl(out_dir / "all_dev.jsonl", dev)
     write_pairs_jsonl(out_dir / "all_test.jsonl", test)
     write_pairs_jsonl(out_dir / "all.jsonl", unique)
+    write_pairs_jsonl(out_dir / "all_update.jsonl", update_pairs)
+    write_pairs_jsonl(out_dir / "all_single_version.jsonl", sv_pairs)
     manifest["combined"] = {
         **_summarize_pairs(unique),
         "n_dev": len(dev),
         "n_test": len(test),
+        "n_update": len(update_pairs),
+        "n_single_version": len(sv_pairs),
         "dev_path": str(out_dir / "all_dev.jsonl"),
         "test_path": str(out_dir / "all_test.jsonl"),
+        "note": (
+            "all_dev/all_test are update-discrimination splits (RQ1/RQ3); "
+            "MCPTox single-version poison is in all_single_version.jsonl only."
+        ),
     }
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

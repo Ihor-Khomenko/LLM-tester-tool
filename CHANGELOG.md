@@ -14,19 +14,21 @@
 
 ### Fixed — Method 2 review blockers (PR #43)
 
-* Single-version \(R\) (benign anchors only); version distance stays in A4;
-  default trust \(v=1-\min(1,R+\Delta R)\) so `no_delta` ≠ full M2.
-* Real Ollama backends for B3–B5; B3 classifiers loaded once; unavailable =
-  error (not allow); `--b3-mock` for CI; `--judge-model` / `--embed-model`
-  (+ env) defaulting to `qwen2.5:7b` / `nomic-embed-text`.
-* MCPTox loader matches real nested `pure_tool.json` (485 poisoned / 45
-  servers; no clean originals → reconstructed priors); SecCARD / Do-Not-Mention
-  honesty + `source` field; resume idempotent on
-  `(pair_id, system, config_hash, seed)`; per-system `calibration_status`.
-* Subtle-drift generator + git/npm benign-update collector; response cache;
-  cluster-bootstrap AUC; McNemar on legitimate/malicious splits + Holm;
-  mixed-script-only homoglyph; provenance store documented as not implemented;
-  `data/artifact_trust/` gitignored.
+* Single-version \(R\) (benign anchors only); version distance stays in A4.
+* Owner A/B first-class systems: `m2_sum` (\(v=1-\min(1,R+\Delta R)\)) and
+  `m2_lambda` (\(v=1-\min(1,R+\lambda\cdot\Delta R)\), \(\lambda\) from fixed
+  dev grid); separate calibration; paired McNemar + cluster AUC diff; `max`
+  kept as documented degenerate reference only.
+* Real Ollama backends for B3–B5; B5 strictly single-version; `b5b_judge_ctx`
+  for previous-context judge; B3 load-once; unavailable = error; `--b3-mock`.
+* `--judge-model` / `--embed-model` (+ env); defaults `qwen2.5:7b` /
+  `nomic-embed-text`.
+* MCPTox = single-version poison set (485/45; no prior / no ΔR; excluded from
+  RQ1/RQ3; `single_version_tpr`); resume key `(pair_id, system, seed,
+  model_config)` independent of `--systems`/`--limit`/`--out_dir`.
+* Real git-tag benign collector (TS/JS/Python/Go + JSON) with pinned repo
+  config; subtle-drift `--generator ollama|mock` with `generator_status` (no
+  silent fallback); configurable anchors + `no_anchors` ablation.
 
 ### Added — Opt-in A/B arm `oberih_s3biz` (S3 business-lookup soften)
 
