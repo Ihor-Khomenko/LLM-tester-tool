@@ -851,7 +851,9 @@ def run_evaluation(
 
     # Explicit aggregate across seeds (same system + model_config_hash only).
     aggregate_stats: Dict[str, Dict[str, Any]] = {}
-    by_system_all: Dict[str, List[Dict[str, Any]]] = {}
+    # Current-run filter: never silently pool Holm / A/B / layers across seeds.
+    current_seed = int(config.seed)
+    by_system_current: Dict[str, List[Dict[str, Any]]] = {}
     for (sys_name, mch), pooled in by_system_mch.items():
         update_rows, sv_rows = _partition_rows(pooled)
         usable = [r for r in update_rows if not r.get("error")]
@@ -876,17 +878,39 @@ def run_evaluation(
                 "calibration_status", "n/a"
             )
         aggregate_stats[agg_key] = st
-        # Prefer current-run seed+hash for arm-level table / Holm
-        if mch == mch_by_system.get(sys_name) or sys_name not in stats_by_arm:
-            stats_by_arm[sys_name] = st
-        by_system_all.setdefault(sys_name, []).extend(pooled)
+        # Arm-level table uses the current seed + matching model config only
+        if mch == mch_by_system.get(sys_name):
+            cur_rows = [
+                r
+                for r in pooled
+                if int(r.get("seed") or 0) == current_seed
+                and str(r.get("model_config_hash") or r.get("config_hash") or "") == mch
+            ]
+            if cur_rows:
+                cu, csv_ = _partition_rows(cur_rows)
+                usable_cur = [r for r in cu if not r.get("error")]
+                st_cur = compute_method2_stats(usable_cur, seed=current_seed)
+                st_cur["grouping"] = {
+                    "system": sys_name,
+                    "seed": current_seed,
+                    "model_config_hash": mch,
+                    "level": "current_seed",
+                }
+                if sys_name in calibration:
+                    st_cur["calibration_status"] = calibration[sys_name].get(
+                        "calibration_status", "n/a"
+                    )
+                stats_by_arm[sys_name] = st_cur
+                by_system_current[sys_name] = cur_rows
+            elif sys_name not in stats_by_arm:
+                stats_by_arm[sys_name] = st
 
-    # Layered reporting: real vs synthetic vs combined (update pairs only).
+    # Layered reporting: real vs synthetic vs combined (current seed only).
     def _row_source(r: Dict[str, Any]) -> str:
         return str(r.get("source") or (r.get("meta") or {}).get("source") or "").lower()
 
     layer_stats: Dict[str, Dict[str, Any]] = {}
-    for arm, arm_rows in by_system_all.items():
+    for arm, arm_rows in by_system_current.items():
         update_rows, _ = _partition_rows(arm_rows)
         usable = [r for r in update_rows if not r.get("error")]
         layers = {
@@ -897,27 +921,33 @@ def run_evaluation(
         for layer, subset in layers.items():
             if not subset and layer != "combined":
                 continue
-            key = f"{arm}|{layer}"
-            st = compute_method2_stats(subset, seed=config.seed)
+            key = f"{arm}|{layer}|seed={current_seed}"
+            st = compute_method2_stats(subset, seed=current_seed)
             if arm in calibration:
                 st["calibration_status"] = calibration[arm].get(
                     "calibration_status", "n/a"
                 )
             st["layer"] = layer
+            st["grouping"] = {
+                "system": arm,
+                "seed": current_seed,
+                "model_config_hash": mch_by_system.get(arm),
+                "level": "current_seed_layer",
+            }
             layer_stats[key] = st
 
-    # Paired A/B (raw McNemar; Holm applied jointly below)
+    # Paired A/B (raw McNemar; Holm applied jointly below) — current seed only
     ab_comparison = None
-    if "m2_sum" in by_system_all and "m2_lambda" in by_system_all:
-        sum_u, _ = _partition_rows(by_system_all["m2_sum"])
-        lam_u, _ = _partition_rows(by_system_all["m2_lambda"])
+    if "m2_sum" in by_system_current and "m2_lambda" in by_system_current:
+        sum_u, _ = _partition_rows(by_system_current["m2_sum"])
+        lam_u, _ = _partition_rows(by_system_current["m2_lambda"])
         ab_comparison = paired_system_comparison(
-            sum_u, lam_u, name_a="m2_sum", name_b="m2_lambda", seed=config.seed
+            sum_u, lam_u, name_a="m2_sum", name_b="m2_lambda", seed=current_seed
         )
 
-    # F3: Holm across the full documented hypothesis family
+    # F3: Holm across the full documented hypothesis family (current seed only)
     baseline_for_holm: Dict[str, List[Dict[str, Any]]] = {}
-    for arm, arm_rows in by_system_all.items():
+    for arm, arm_rows in by_system_current.items():
         if arm in ("m2_sum", "m2_lambda"):
             continue
         if _is_m2_system(arm):
@@ -925,9 +955,9 @@ def run_evaluation(
         u, _ = _partition_rows(arm_rows)
         baseline_for_holm[arm] = [r for r in u if not r.get("error")]
     holm_family = None
-    if "m2_sum" in by_system_all or "m2_lambda" in by_system_all:
-        sum_u, _ = _partition_rows(by_system_all.get("m2_sum") or [])
-        lam_u, _ = _partition_rows(by_system_all.get("m2_lambda") or [])
+    if "m2_sum" in by_system_current or "m2_lambda" in by_system_current:
+        sum_u, _ = _partition_rows(by_system_current.get("m2_sum") or [])
+        lam_u, _ = _partition_rows(by_system_current.get("m2_lambda") or [])
         holm_family = build_holm_family(
             m2_sum_rows=[r for r in sum_u if not r.get("error")],
             m2_lambda_rows=[r for r in lam_u if not r.get("error")],

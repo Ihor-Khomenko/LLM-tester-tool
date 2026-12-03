@@ -12,9 +12,11 @@ from llm_tester.artifact_trust.datasets.collector import (
     collect_benign_updates_from_config,
 )
 from llm_tester.artifact_trust.datasets.generators import (
+    export_audit_csv,
     generate_mcp_pairs,
     generate_skill_pairs,
     generate_subtle_drift_via_judge,
+    generate_synthetic_legit_dataset,
 )
 from llm_tester.artifact_trust.datasets.mcptox import load_mcptox_pairs, summarize_mcptox_file
 from llm_tester.artifact_trust.datasets.skills import (
@@ -78,6 +80,10 @@ def build_all_datasets(
     generator: str = "mock",
     gen_model: str = "qwen2.5:7b",
     subtle_n: Optional[int] = None,
+    synthetic_legit: bool = False,
+    synthetic_legit_n: int = 1000,
+    judge_model: str = "phi4-mini",
+    audit_n: int = 100,
 ) -> Dict[str, Any]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -87,6 +93,8 @@ def build_all_datasets(
         "download": download,
         "generator": generator,
         "gen_model": gen_model,
+        "judge_model": judge_model,
+        "synthetic_legit": synthetic_legit,
     }
 
     bundles: Dict[str, List[ArtifactPair]] = {}
@@ -140,6 +148,57 @@ def build_all_datasets(
             manifest.setdefault("errors", []).append(
                 {"dataset": "benign_mcp_updates", "error": str(exc)}
             )
+
+    # Synthetic-legit / subtle-mal from real collected seeds (pre-declared n)
+    if synthetic_legit:
+        seed_versions: List[Any] = []
+        for name in ("benign_mcp_updates", "benign_mcp_single_version"):
+            for p in bundles.get(name) or []:
+                if p.current and (p.current.content or "").strip():
+                    seed_versions.append(p.current)
+        # Deduplicate seed texts
+        seen_c = set()
+        uniq_seeds = []
+        for v in seed_versions:
+            key = (v.artifact_id, (v.content or "").strip())
+            if key in seen_c:
+                continue
+            seen_c.add(key)
+            uniq_seeds.append(v)
+        if not uniq_seeds and include_synthetic:
+            # Offline CI fallback: synthetic MCP previous versions as stand-ins
+            uniq_seeds = [
+                p.previous for p in generate_mcp_pairs(n_malicious=20, n_legitimate=20, seed=seed)
+            ]
+        synth = generate_synthetic_legit_dataset(
+            uniq_seeds,
+            n_legitimate=int(synthetic_legit_n),
+            n_malicious=int(synthetic_legit_n),
+            seed=seed + 9,
+            generator=generator,
+            gen_model=gen_model,
+            judge_model=judge_model,
+        )
+        bundles["synthetic_legit"] = list(synth.get("pairs") or [])
+        audit = export_audit_csv(
+            bundles["synthetic_legit"],
+            out_dir / "synthetic_legit_audit_100.csv",
+            n=int(audit_n),
+            seed=seed + 11,
+        )
+        manifest["synthetic_legit"] = {
+            "n_pairs": len(bundles["synthetic_legit"]),
+            "n_ok": synth.get("n_ok"),
+            "n_rejected": synth.get("n_rejected"),
+            "n_error": synth.get("n_error"),
+            "n_legitimate": synth.get("n_legitimate"),
+            "n_malicious": synth.get("n_malicious"),
+            "seeds": synth.get("seeds"),
+            "gen_model": gen_model,
+            "judge_model": judge_model,
+            "audit": audit,
+            "predeclared": True,
+        }
 
     # MCPTox — single-version poison set
     try:

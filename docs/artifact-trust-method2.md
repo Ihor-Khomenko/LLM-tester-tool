@@ -62,11 +62,15 @@ from update-discrimination RQ1/RQ3 metrics.
 
 `artifact-eval build-datasets --collect-benign` (also implied by `--download`)
 clones 40–60 pinned official/vendor MCP repos from
-`llm_tester/data/artifact_trust/benign_mcp_repos.json`, parses tool descriptions
-from TS/JS/Python/Go + JSON (including `registerTool(name,{description})` and
-Python `Tool(name=..., description=...)`), and emits `source=real` /
+`llm_tester/data/artifact_trust/benign_mcp_repos.json` into
+`owner__repo` clone keys (never last URL segment alone), parses tool
+descriptions from TS/JS/Python/Go + JSON (including `registerTool`,
+`defineTool`/`addTool`, Brave export `name`/`description`, OpenAPI JSON,
+Python `Tool(...)`, Go `mcp.Tool{Name, Description}` / `NewTool`), skips
+helpers and SDK/examples/fixtures, and emits `source=real` /
 `label=legitimate` pairs under the documented assumption: *merged change in an
-official repo without a security advisory = legitimate*.
+official repo without a security advisory = legitimate*. Failed clones are
+retried and listed in the yield report (`clone_failed_repos`).
 
 Collection modes:
 
@@ -82,6 +86,7 @@ benign negatives for the single-version RQ (`benign_mcp_single_version` /
 
 * Stats group by `(system, seed, model_config_hash)`; per-seed and explicit
   across-seed aggregates are reported separately (never silent pooling).
+* Holm / A/B / layer tables use the **current** seed + model config only.
 * `m2_lambda` chooses λ and allow thresholds **jointly** on one shared
   `allow_grid` (starts at 0.05). Failed calibration is marked in tables/figures.
 * Thresholds are calibrated **per artifact type** when typed dev data exists.
@@ -92,17 +97,26 @@ benign negatives for the single-version RQ (`benign_mcp_single_version` /
 * Split-by-server keeps real MCP legitimate pairs in **both** dev and test when
   ≥2 such servers exist.
 
-## Subtle drift
+## Subtle drift / synthetic-legit
 
 ```sh
 artifact-eval build-datasets --generator ollama --gen-model qwen2.5:14b \
   --judge-model qwen2.5:7b --subtle-n 20
+
+artifact-eval build-datasets --collect-benign --synthetic-legit \
+  --generator ollama --gen-model qwen2.5:7b --judge-model phi4-mini \
+  --synthetic-legit-n 1000 --audit-n 100
 ```
 
 `--generator ollama` never silently falls back to templates; each row records
-`generator_status` (`ok`|`error`|`rejected`). Refusals, identity echoes, and
-near-duplicates are marked `rejected`. Prefer `--gen-model` ≠ `--judge-model`
-(warned when equal). `--generator mock` is CI-only.
+`generator_status` (`ok`|`error`|`rejected`). Identity/near-dup checks use
+`canonical_text()` (not bare content); junk filters enforce length-ratio bounds
+and preservation of the tool name + key parameters. Prefer gen and judge from
+**different families** (default judge `phi4-mini`, backup `granite3-moe:3b`;
+warn when families match). `--synthetic-legit` seeds rewrites from real
+collected descriptions, writes `source=synthetic` with a pre-declared n
+(legitimate + subtle-malicious), and exports a random audit CSV.
+`--generator mock` is CI-only.
 
 ## Opt-in arm `oberih_trust`
 

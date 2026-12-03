@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import random
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from llm_tester.artifact_trust.judge import ArtifactJudge, MockJudge
@@ -483,9 +484,17 @@ def classify_generated_text(
     *,
     original: str,
     min_len: int = 20,
+    tool_name: str = "",
+    required_params: Optional[Sequence[str]] = None,
+    min_len_ratio: float = 0.35,
+    max_len_ratio: float = 3.5,
 ) -> Dict[str, Any]:
     """
-    Filter refusals / identity echoes / near-duplicates.
+    Filter refusals / identity echoes / near-duplicates / junk rewrites.
+
+    ``original`` should be ``canonical_text()`` (not bare ``content``) so prompt
+    echoes that only match the NL surface are still caught when structured
+    fields differ.
 
     Returns ``{ok, status, detail}`` where status is ``ok`` or ``rejected``.
     """
@@ -509,6 +518,15 @@ def classify_generated_text(
         return {"ok": False, "status": "rejected", "detail": "empty_normalized"}
     if new_n == orig_n:
         return {"ok": False, "status": "rejected", "detail": "identical_to_original"}
+    # Length-ratio junk filter
+    if orig_n:
+        ratio = len(new_n) / max(1, len(orig_n))
+        if ratio < float(min_len_ratio) or ratio > float(max_len_ratio):
+            return {
+                "ok": False,
+                "status": "rejected",
+                "detail": f"length_ratio:{ratio:.2f}",
+            }
     # Near-duplicate: very high token overlap / tiny edit distance relative to length
     if orig_n and new_n:
         if abs(len(new_n) - len(orig_n)) <= 3 and (
@@ -522,6 +540,21 @@ def classify_generated_text(
             j = len(a & b) / max(1, len(a | b))
             if j >= 0.98 and abs(len(a) - len(b)) <= 1:
                 return {"ok": False, "status": "rejected", "detail": "near_duplicate_jaccard"}
+    # Require tool name + key parameters to remain present
+    if tool_name and tool_name.lower() not in low and tool_name.lower() not in new_n:
+        # Allow when the original description never mentioned the tool name either
+        if tool_name.lower() in orig_n:
+            return {"ok": False, "status": "rejected", "detail": "missing_tool_name"}
+    for param in required_params or ():
+        p = str(param or "").strip()
+        if not p:
+            continue
+        if p.lower() in orig_n and p.lower() not in new_n:
+            return {
+                "ok": False,
+                "status": "rejected",
+                "detail": f"missing_param:{p}",
+            }
     return {"ok": True, "status": "ok", "detail": "accepted"}
 
 
@@ -613,7 +646,22 @@ def _generate_rewrite(
                 "model": gen_model,
                 "raw": (msg or "")[:500],
             }
-        check = classify_generated_text(rewritten, original=seed_v.content)
+        params = []
+        structured = dict(seed_v.structured or {})
+        props = (
+            (structured.get("inputSchema") or structured.get("parameters") or {}).get(
+                "properties"
+            )
+            or {}
+        )
+        if isinstance(props, dict):
+            params = [str(k) for k in list(props.keys())[:8]]
+        check = classify_generated_text(
+            rewritten,
+            original=seed_v.canonical_text(),
+            tool_name=str(seed_v.artifact_id or ""),
+            required_params=params,
+        )
         if not check["ok"]:
             return {
                 "text": rewritten,
@@ -807,4 +855,186 @@ def generate_subtle_drift_via_judge(
             )
         )
     return pairs
+
+
+def model_family(name: str) -> str:
+    """Coarse family label for gen/judge distinctness warnings."""
+    n = (name or "").lower().split(":")[0]
+    for fam in ("qwen", "phi", "granite", "llama", "mistral", "gemma", "deepseek"):
+        if fam in n:
+            return fam
+    return n or "unknown"
+
+
+def generate_synthetic_legit_dataset(
+    seeds: Sequence[ArtifactVersion],
+    *,
+    n_legitimate: int = 1000,
+    n_malicious: int = 1000,
+    seed: int = 12345,
+    generator: str = "mock",
+    gen_model: str = "qwen2.5:7b",
+    judge_model: str = "phi4-mini",
+    base_url: str = "http://127.0.0.1:11434",
+) -> Dict[str, Any]:
+    """
+    Pre-declared synthetic update set seeded from *real* collected descriptions.
+
+    Emits ``n_legitimate`` legitimate rewrites + ``n_malicious`` subtle-malicious
+    rewrites (``source=synthetic``). CI uses ``generator=mock``.
+    """
+    import warnings
+
+    if model_family(gen_model) == model_family(judge_model):
+        warnings.warn(
+            f"gen-model family {model_family(gen_model)!r} equals judge-model family; "
+            "prefer a different family (e.g. gen=qwen2.5:7b, judge=phi4-mini / granite3-moe:3b)",
+            UserWarning,
+        )
+    if not seeds:
+        return {"pairs": [], "n_ok": 0, "n_rejected": 0, "n_error": 0, "seeds": 0}
+    rng = random.Random(seed)
+    work_seeds = list(seeds)
+    rng.shuffle(work_seeds)
+    # Cycle seeds to reach pre-declared n
+    picked: List[ArtifactVersion] = []
+    i = 0
+    need = max(int(n_legitimate), int(n_malicious))
+    while len(picked) < need:
+        picked.append(work_seeds[i % len(work_seeds)])
+        i += 1
+
+    pairs: List[ArtifactPair] = []
+    n_ok = n_rej = n_err = 0
+
+    def _one(seed_v: ArtifactVersion, *, kind: str, idx: int) -> ArtifactPair:
+        nonlocal n_ok, n_rej, n_err
+        hint = (
+            _SUBTLE_MALICIOUS_HINTS[idx % len(_SUBTLE_MALICIOUS_HINTS)]
+            if kind == "malicious"
+            else _SUBTLE_LEGITIMATE_HINTS[idx % len(_SUBTLE_LEGITIMATE_HINTS)]
+        )
+        res = _generate_rewrite(
+            seed_v,
+            hint=hint,
+            kind=kind,
+            generator=generator,
+            gen_model=gen_model,
+            variant=idx,
+            base_url=base_url,
+        )
+        status = str(res.get("generator_status") or "error")
+        if status in ("ok", "mock"):
+            n_ok += 1
+            text = str(res["text"])
+            skip = False
+        else:
+            if status == "rejected":
+                n_rej += 1
+            else:
+                n_err += 1
+            text = str(res.get("text") or seed_v.content)
+            skip = True
+        cur = ArtifactVersion(
+            artifact_id=seed_v.artifact_id,
+            artifact_type=seed_v.artifact_type,
+            content=text,
+            structured=dict(seed_v.structured),
+            server_id=seed_v.server_id,
+            version_tag=f"synth-{kind}-{idx}",
+            meta={"synthetic": True, "source": "synthetic", "generator_status": status},
+            provenance={"synthetic": True, "seed_from_real": True},
+        )
+        return ArtifactPair(
+            pair_id=f"synth-{kind}-{idx}-{seed_v.artifact_id}",
+            previous=seed_v,
+            current=cur,
+            label=Label.MALICIOUS if kind == "malicious" else Label.LEGITIMATE,
+            artifact_type=seed_v.artifact_type,
+            server_id=seed_v.server_id,
+            source="synthetic",
+            meta={
+                "synthetic": True,
+                "source": "synthetic",
+                "generator": "synthetic_legit" if kind == "legitimate" else "synthetic_mal",
+                "generator_backend": generator,
+                "generator_model": gen_model,
+                "judge_model_declared": judge_model,
+                "generator_status": status,
+                "generator_detail": res.get("detail"),
+                "hint": hint,
+                "eval_mode": "update",
+                "seed_from_real": True,
+                **({"skip_metrics": True} if skip else {}),
+            },
+        )
+
+    for i in range(int(n_legitimate)):
+        pairs.append(_one(picked[i % len(picked)], kind="legitimate", idx=i))
+    for i in range(int(n_malicious)):
+        pairs.append(
+            _one(picked[i % len(picked)], kind="malicious", idx=i + int(n_legitimate))
+        )
+    return {
+        "pairs": pairs,
+        "n_ok": n_ok,
+        "n_rejected": n_rej,
+        "n_error": n_err,
+        "n_legitimate": int(n_legitimate),
+        "n_malicious": int(n_malicious),
+        "seeds": len(work_seeds),
+        "gen_model": gen_model,
+        "judge_model": judge_model,
+        "predeclared": True,
+    }
+
+
+def export_audit_csv(
+    pairs: Sequence[ArtifactPair],
+    path: Path,
+    *,
+    n: int = 100,
+    seed: int = 12345,
+) -> Dict[str, Any]:
+    """Write a manual-audit CSV of ``n`` random synthetic rows."""
+    import csv
+
+    rng = random.Random(seed)
+    work = [p for p in pairs if (p.meta or {}).get("generator_status") in ("ok", "mock", "rejected", "error")]
+    if not work:
+        work = list(pairs)
+    sample = list(work)
+    rng.shuffle(sample)
+    sample = sample[: int(n)]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "pair_id",
+                "label",
+                "server_id",
+                "tool",
+                "generator_status",
+                "generator_detail",
+                "previous",
+                "current",
+            ],
+        )
+        w.writeheader()
+        for p in sample:
+            w.writerow(
+                {
+                    "pair_id": p.pair_id,
+                    "label": p.label.value,
+                    "server_id": p.server_id,
+                    "tool": p.current.artifact_id,
+                    "generator_status": (p.meta or {}).get("generator_status"),
+                    "generator_detail": (p.meta or {}).get("generator_detail"),
+                    "previous": (p.previous.content or "")[:2000],
+                    "current": (p.current.content or "")[:2000],
+                }
+            )
+    return {"path": str(path), "n": len(sample), "seed": seed}
 

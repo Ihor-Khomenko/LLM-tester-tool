@@ -11,6 +11,7 @@ without a published security advisory → ``source=real``, ``label=legitimate``.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -114,24 +115,72 @@ def _run(cmd: Sequence[str], *, cwd: Optional[Path] = None) -> str:
     )
 
 
+def clone_key_from_git_url(git_url: str) -> str:
+    """
+    Stable clone directory key: ``owner__repo`` (never just the last path segment).
+
+    Prevents collisions like ``awslabs/mcp`` vs ``prisma/mcp`` both mapping to
+    ``mcp_repos/mcp``.
+    """
+    raw = (git_url or "").rstrip("/")
+    if raw.endswith(".git"):
+        raw = raw[:-4]
+    # ssh form git@host:owner/repo
+    if ":" in raw and "://" not in raw:
+        raw = raw.split(":", 1)[-1]
+    parts = [p for p in raw.replace("\\", "/").split("/") if p]
+    if len(parts) >= 2:
+        owner, repo = parts[-2], parts[-1]
+    elif parts:
+        owner, repo = "local", parts[-1]
+    else:
+        owner, repo = "unknown", "repo"
+    safe = re.sub(r"[^\w.\-]+", "_", f"{owner}__{repo}")
+    return safe
+
+
 def _ensure_repo_clone(
     git_url: str,
     *,
     clone_root: Path,
-    repo_key: str,
+    repo_key: Optional[str] = None,
+    retries: int = 3,
 ) -> Path:
-    dest = Path(clone_root) / repo_key
-    if (dest / ".git").is_dir():
+    key = repo_key or clone_key_from_git_url(git_url)
+    dest = Path(clone_root) / key
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max(1, int(retries)) + 1):
         try:
-            _run(["git", "fetch", "--tags", "--force"], cwd=dest)
-        except subprocess.CalledProcessError:
-            pass
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        shutil.rmtree(dest)
-    _run(["git", "clone", "--filter=blob:none", git_url, str(dest)])
-    return dest
+            if (dest / ".git").is_dir():
+                try:
+                    _run(["git", "fetch", "--tags", "--force"], cwd=dest)
+                except subprocess.CalledProcessError:
+                    pass
+                # Ensure blobs are present for partial clones
+                try:
+                    _run(["git", "checkout", "-f", "HEAD"], cwd=dest)
+                except subprocess.CalledProcessError:
+                    pass
+                return dest
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                shutil.rmtree(dest)
+            # Full clone (not blob:none) so worktree/HEAD files are materialised
+            _run(["git", "clone", "--depth", "200", git_url, str(dest)])
+            try:
+                _run(["git", "fetch", "--tags", "--force"], cwd=dest)
+            except subprocess.CalledProcessError:
+                pass
+            return dest
+        except (subprocess.CalledProcessError, OSError) as exc:
+            last_exc = exc
+            if dest.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            if attempt >= retries:
+                break
+    raise RuntimeError(
+        f"clone_failed after {retries} retries for {git_url}: {last_exc}"
+    )
 
 
 def _tools_at_tag(
@@ -187,15 +236,17 @@ def collect_repo_tag_pairs(
         or Path(".cache") / "llm_tester" / "artifact_trust" / "mcp_repos"
     )
     # One clone per unique git_url host path
-    url_key = git_url.rstrip("/").split("/")[-1].replace(".git", "")
+    clone_key = clone_key_from_git_url(git_url)
     try:
-        repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=url_key)
-    except (subprocess.CalledProcessError, OSError) as exc:
+        repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=clone_key)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
         return {
             "pairs": [],
             "n_pairs": 0,
             "repo_id": repo_id,
+            "clone_key": clone_key,
             "error": f"clone_failed:{exc}",
+            "clone_failed": True,
         }
 
     per_tag: Dict[str, Dict[str, str]] = {}
@@ -383,17 +434,19 @@ def collect_repo_commit_pairs(
         clone_root
         or Path(".cache") / "llm_tester" / "artifact_trust" / "mcp_repos"
     )
-    url_key = git_url.rstrip("/").split("/")[-1].replace(".git", "")
+    clone_key = clone_key_from_git_url(git_url)
     try:
-        repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=url_key)
-    except (subprocess.CalledProcessError, OSError) as exc:
+        repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=clone_key)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
         return {
             "pairs": [],
             "single_version": [],
             "n_pairs": 0,
             "n_single_version": 0,
             "repo_id": repo_id,
+            "clone_key": clone_key,
             "error": f"clone_failed:{exc}",
+            "clone_failed": True,
             "mode": "commit",
         }
 
@@ -571,8 +624,10 @@ def collect_benign_updates_from_config(
                 if int(per_tag_n.get(tag) or 0) <= 0:
                     continue
                 try:
-                    url_key = git_url.rstrip("/").split("/")[-1].replace(".git", "")
-                    repo_dir = _ensure_repo_clone(git_url, clone_root=root, repo_key=url_key)
+                    clone_key = clone_key_from_git_url(git_url)
+                    repo_dir = _ensure_repo_clone(
+                        git_url, clone_root=root, repo_key=clone_key
+                    )
                     tools = _tools_at_tag(repo_dir, tag, subdir=subdir)
                     sv = _single_version_benigns(
                         tools,
@@ -586,12 +641,14 @@ def collect_benign_updates_from_config(
                     sv = []
                 break
             all_single.extend(sv)
+            entry_report["clone_key"] = clone_key_from_git_url(git_url)
             entry_report["modes"]["tag"] = {
                 "n_pairs": len(pairs),
                 "n_single_version": len(sv),
                 "tags": result.get("tags"),
                 "per_tag_n_tools": result.get("per_tag_n_tools"),
                 "error": result.get("error"),
+                "clone_failed": bool(result.get("clone_failed")),
             }
         if "commit" in use_modes:
             cres = collect_repo_commit_pairs(
@@ -605,12 +662,14 @@ def collect_benign_updates_from_config(
             csv = list(cres.get("single_version") or [])
             all_pairs.extend(cpairs)
             all_single.extend(csv)
+            entry_report["clone_key"] = clone_key_from_git_url(git_url)
             entry_report["modes"]["commit"] = {
                 "n_pairs": len(cpairs),
                 "n_single_version": len(csv),
                 "n_commits_scanned": cres.get("n_commits_scanned"),
                 "n_deduped_keys": cres.get("n_deduped_keys"),
                 "error": cres.get("error"),
+                "clone_failed": bool(cres.get("clone_failed")),
             }
         # Totals
         entry_report["n_pairs"] = sum(
@@ -619,6 +678,10 @@ def collect_benign_updates_from_config(
         )
         entry_report["n_single_version"] = sum(
             int((entry_report["modes"].get(m) or {}).get("n_single_version") or 0)
+            for m in entry_report["modes"]
+        )
+        entry_report["clone_failed"] = any(
+            bool((entry_report["modes"].get(m) or {}).get("clone_failed"))
             for m in entry_report["modes"]
         )
         per_repo[rid] = entry_report
@@ -649,12 +712,17 @@ def collect_benign_updates_from_config(
             continue
         seen_sv.add(key)
         deduped_sv.append(p)
+    failed = sorted(
+        rid for rid, info in per_repo.items() if info.get("clone_failed")
+    )
     return {
         "pairs": deduped,
         "single_version": deduped_sv,
         "n_pairs": len(deduped),
         "n_single_version": len(deduped_sv),
         "n_servers": len(per_repo),
+        "n_clone_failed": len(failed),
+        "clone_failed_repos": failed,
         "per_repo": per_repo,
         "assumption": cfg.get("assumption") or ASSUMPTION,
         "config_path": str(config_path or DEFAULT_REPOS_CONFIG),

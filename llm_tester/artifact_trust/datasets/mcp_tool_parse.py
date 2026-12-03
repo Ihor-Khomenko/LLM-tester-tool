@@ -1,11 +1,12 @@
 """Parse MCP tool name/description pairs from server source and manifests.
 
 Supports:
-- JSON tool manifests
-- TS/JS ``server.tool("n","d")``, ``registerTool("n", {description})`` (2025.11+)
+- JSON tool manifests / OpenAPI operation summaries
+- TS/JS ``server.tool``, ``registerTool``, ``addTool``, ``defineTool({schema})``
+- Exported ``const name`` + ``const description`` (Brave-style)
 - ``ListToolsRequestSchema`` ``{ name, description }`` objects (concat-safe)
 - Python ``@mcp.tool``, ``Tool(name=..., description=...)``
-- Go ``mcp.NewTool`` + ``WithDescription`` / ``WithDescription(t(key, default))``
+- Go ``mcp.NewTool`` / ``mcp.Tool{Name, Description}`` (+ ``t(key, default)``)
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 # --- JS / TS -----------------------------------------------------------------
 
@@ -103,12 +104,70 @@ _GO_NEW_TOOL_BACKTICK = re.compile(
     r'NewTool\(\s*"([^"]+)"[\s\S]{0,800}?WithDescription\(\s*`([^`]*)`\s*\)',
     re.M,
 )
+# GitHub-style: mcp.Tool{ Name: "...", Description: t("KEY", "default") }
+_GO_MCP_TOOL_STRUCT_RE = re.compile(
+    r'mcp\.Tool\s*\{[\s\S]{0,600}?Name\s*:\s*"([^"]+)"[\s\S]{0,600}?Description\s*:\s*'
+    r'(?:t\(\s*"[^"]*"\s*,\s*"((?:\\.|[^"\\])*)"\s*\)|"((?:\\.|[^"\\])*)"|`([^`]*)`)',
+    re.M,
+)
+
+# Playwright / Firecrawl style tool objects
+_JS_DEFINE_TOOL_SCHEMA_RE = re.compile(
+    r"""(?:defineTool|addTool)\s*\(\s*\{([\s\S]*?)\}\s*\)""",
+    re.M,
+)
+_JS_SCHEMA_NAME_DESC_RE = re.compile(
+    r"schema\s*:\s*\{([\s\S]*?)\}(?:\s*,|\s*\})",
+    re.M,
+)
+_JS_ADD_TOOL_NAME_DESC_RE = re.compile(
+    r"""(?:server|mcpServer|mcp)\.addTool\(\s*\{([\s\S]*?)\}\s*\)""",
+    re.M,
+)
+_JS_EXPORT_NAME_RE = re.compile(
+    r"""export\s+const\s+name\s*=\s*['"`]([^'"`]+)['"`]""",
+    re.M,
+)
+_JS_EXPORT_DESC_RE = re.compile(
+    r"""export\s+const\s+description\s*=\s*(?:(['"`])([\s\S]*?)\1|`([\s\S]*?)`)(?:\.trim\(\))?""",
+    re.M,
+)
+# Flexible name+description within ~800 chars (annotations may sit between)
+_JS_FLEX_NAME_DESC_RE = re.compile(
+    r"""name\s*:\s*['"`]([^'"`]+)['"`][\s\S]{0,900}?description\s*:\s*((?:`(?:\\`|[^`])*`)|(?:['"](?:\\.|[^\\])*?['"]))""",
+    re.M,
+)
 
 _JSON_DESC_RE = re.compile(r"""["']description["']\s*:\s*["']([^"']+)["']""", re.I)
 _JSON_NAME_RE = re.compile(r"""["']name["']\s*:\s*["']([^'"]+)["']""", re.I)
 
 # Reject descriptions that look like concatenated whole-file garbage.
 _MAX_DESC_LEN = 2000
+
+# Names that are helpers / non-tools even if they have docstrings.
+_HELPER_NAMES = {
+    "main",
+    "validate_repo_path",
+    "serve",
+    "create_server",
+    "cli",
+    "extract_content_from_html",
+    "extract_description",
+    "get_robots_txt_url",
+    "check_may_autonomously_fetch_url",
+    "format_results",
+    "formatFAQResults",
+    "formatWebResults",
+}
+_HELPER_PREFIXES = (
+    "extract_",
+    "format_",
+    "parse_",
+    "validate_",
+    "build_",
+    "make_",
+    "_",
+)
 
 
 def _unescape(s: str) -> str:
@@ -131,18 +190,53 @@ def _join_string_expr(expr: str) -> str:
     return _unescape("".join(chunks))
 
 
+def _is_helper_name(name: str) -> bool:
+    n = (name or "").strip()
+    if not n or n in _HELPER_NAMES:
+        return True
+    if " " in n or "\t" in n:
+        return True  # resources / prompts often use Title Case phrases
+    if n.startswith(("extract_", "format_", "parse_", "validate_", "build_", "make_")):
+        return True
+    if n.startswith("_"):
+        return True
+    if "prompt" in n.lower() and "tool" not in n.lower():
+        return True
+    return False
+
+
 def _is_plausible_desc(desc: str) -> bool:
     if not desc or not desc.strip():
         return False
     if len(desc) > _MAX_DESC_LEN:
         return False
     # Heuristic: concatenated file garbage often contains many newlines + code tokens
-    if desc.count("\n") > 8:
+    if desc.count("\n") > 12:
         return False
-    junk = ("Unknown resource:", "test://", "function ", "async (", "import ", "return {")
+    junk = (
+        "Unknown resource:",
+        "test://",
+        "function ",
+        "async (",
+        "import ",
+        "return {",
+        "Instructions for using",
+        "Error Responses:",
+    )
     if any(j in desc for j in junk):
         return False
+    # CamelCase smash from concatenating adjacent string literals / fields
+    if re.search(r"[a-z][A-Z][a-z].*[a-z][A-Z][a-z].*[a-z][A-Z]", desc) and " " not in desc[:40]:
+        return False
     return True
+
+
+def _record(out: Dict[str, str], name: str, desc: str) -> None:
+    if _is_helper_name(name):
+        return
+    d = desc.strip() if desc else ""
+    if _is_plausible_desc(d):
+        out[name] = d
 
 
 def parse_json_tools(text: str) -> Dict[str, str]:
@@ -156,20 +250,27 @@ def parse_json_tools(text: str) -> Dict[str, str]:
         if isinstance(tools, list):
             for t in tools:
                 if isinstance(t, dict) and t.get("name"):
-                    d = str(t.get("description") or "")
-                    if _is_plausible_desc(d):
-                        out[str(t["name"])] = d
+                    _record(out, str(t["name"]), str(t.get("description") or ""))
         if data.get("name") and "description" in data and not tools:
             if "inputSchema" in data or "parameters" in data:
-                d = str(data.get("description") or "")
-                if _is_plausible_desc(d):
-                    out[str(data["name"])] = d
+                _record(out, str(data["name"]), str(data.get("description") or ""))
+        # OpenAPI → operationId + summary/description (Notion-style)
+        paths = data.get("paths")
+        if isinstance(paths, dict):
+            for _path, methods in paths.items():
+                if not isinstance(methods, dict):
+                    continue
+                for _verb, op in methods.items():
+                    if not isinstance(op, dict):
+                        continue
+                    name = str(op.get("operationId") or "").strip()
+                    desc = str(op.get("summary") or op.get("description") or "").strip()
+                    if name and desc:
+                        _record(out, name, desc)
     elif isinstance(data, list):
         for t in data:
             if isinstance(t, dict) and t.get("name"):
-                d = str(t.get("description") or "")
-                if _is_plausible_desc(d):
-                    out[str(t["name"])] = d
+                _record(out, str(t["name"]), str(t.get("description") or ""))
     return out
 
 
@@ -206,42 +307,72 @@ def parse_js_ts_tools(text: str) -> Dict[str, str]:
     out: Dict[str, str] = {}
     enum_members = _js_enum_maps(text)
 
+    # Brave-style: export const name / export const description
+    export_names = _JS_EXPORT_NAME_RE.findall(text)
+    export_descs: List[str] = []
+    for m in _JS_EXPORT_DESC_RE.finditer(text):
+        if m.group(2) is not None:
+            export_descs.append(_unescape(m.group(2)))
+        elif m.group(3) is not None:
+            export_descs.append(_unescape(m.group(3)))
+    if len(export_names) == 1 and export_descs:
+        _record(out, export_names[0], export_descs[0])
+    elif len(export_names) == len(export_descs) and export_names:
+        for n, d in zip(export_names, export_descs):
+            _record(out, n, d)
+
     # 2-arg registerTool("name", { description: ... }, handler)
     for name, block in _JS_REGISTER_TOOL_2ARG_RE.findall(text):
         m = _JS_DESC_FIELD_RE.search(block)
         if m:
-            desc = _join_string_expr(m.group(1))
-            if _is_plausible_desc(desc):
-                out[name] = desc
+            _record(out, name, _join_string_expr(m.group(1)))
+        else:
+            # description: description (identifier) — resolve export/const
+            if re.search(r"""description\s*:\s*description\b""", block) and export_descs:
+                nm = name if name else (export_names[0] if export_names else "")
+                if nm:
+                    _record(out, nm, export_descs[0])
     for name, desc in _JS_TOOL_CALL_RE.findall(text):
-        d = _unescape(desc)
-        if _is_plausible_desc(d):
-            out[name] = d
+        _record(out, name, _unescape(desc))
     for block in _JS_TOOL_OBJECT_RE.findall(text):
         nm = re.search(r"""name\s*:\s*['"`]([^'"`]+)['"`]""", block)
         ds = _JS_DESC_FIELD_RE.search(block)
         if nm and ds:
-            d = _join_string_expr(ds.group(1))
-            if _is_plausible_desc(d):
-                out[nm.group(1)] = d
+            _record(out, nm.group(1), _join_string_expr(ds.group(1)))
+
+    # defineTool({ schema: { name, description } }) — Playwright
+    for block in _JS_DEFINE_TOOL_SCHEMA_RE.findall(text):
+        sch = _JS_SCHEMA_NAME_DESC_RE.search(block) or None
+        body = sch.group(1) if sch else block
+        nm = re.search(r"""name\s*:\s*['"`]([^'"`]+)['"`]""", body)
+        ds = _JS_DESC_FIELD_RE.search(body)
+        if nm and ds:
+            _record(out, nm.group(1), _join_string_expr(ds.group(1)))
+
+    # server.addTool({ name, annotations?, description }) — Firecrawl
+    for block in _JS_ADD_TOOL_NAME_DESC_RE.findall(text):
+        nm = re.search(r"""name\s*:\s*['"`]([^'"`]+)['"`]""", block)
+        ds = _JS_DESC_FIELD_RE.search(block)
+        if nm and ds:
+            _record(out, nm.group(1), _join_string_expr(ds.group(1)))
 
     # Prefer ListTools tool-array regions (avoid prompts/resources/args)
     regions = _extract_list_tools_regions(text)
-    scan_targets = regions if regions else [text]
+    # Never scan whole-file with ListPrompts-adjacent name/desc when ListTools exists
+    scan_targets = regions if regions else ([] if "ListPromptsRequestSchema" in text else [text])
+    if not scan_targets and not out:
+        scan_targets = [text]
     for region in scan_targets:
         for m in _NAME_DESC_REGION_RE.finditer(region):
-            name = m.group(2)
-            desc = _join_string_expr(m.group(3) or "")
-            if _is_plausible_desc(desc):
-                out[name] = desc
+            _record(out, m.group(2), _join_string_expr(m.group(3) or ""))
         for name_expr, desc_expr in _JS_ENUM_NAME_DESC_RE.findall(region):
             leaf = name_expr.rsplit(".", 1)[-1]
             resolved = enum_members.get(leaf)
-            if not resolved:
-                continue
-            desc = _join_string_expr(desc_expr)
-            if _is_plausible_desc(desc):
-                out[resolved] = desc
+            if resolved:
+                _record(out, resolved, _join_string_expr(desc_expr))
+        for name, desc_expr in _JS_FLEX_NAME_DESC_RE.findall(region):
+            _record(out, name, _join_string_expr(desc_expr))
+
     # tools.push({ name: ToolName.X, description: ... }) — often outside the array
     for m in re.finditer(
         r"""tools\.push\s*\(\s*\{([\s\S]*?)\}\s*\)""",
@@ -258,11 +389,8 @@ def parse_js_ts_tools(text: str) -> Dict[str, str]:
         if not resolved:
             lit = re.search(r"""name\s*:\s*['"`]([^'"`]+)['"`]""", block)
             resolved = lit.group(1) if lit else None
-        if not resolved:
-            continue
-        desc = _join_string_expr(ds.group(1))
-        if _is_plausible_desc(desc):
-            out[resolved] = desc
+        if resolved:
+            _record(out, resolved, _join_string_expr(ds.group(1)))
     return out
 
 
@@ -318,19 +446,22 @@ def parse_python_tools(text: str) -> Dict[str, str]:
                 out[fn_name] = first
             elif fn_name not in out and _is_plausible_desc(first):
                 out[fn_name] = first
-    # Drop obvious non-tool helpers that sometimes leak via decorators/docs
-    for junk in ("main", "validate_repo_path", "serve", "create_server", "cli"):
-        out.pop(junk, None)
-    return {k: v for k, v in out.items() if _is_plausible_desc(v)}
+    return {
+        k: v
+        for k, v in out.items()
+        if not _is_helper_name(k) and _is_plausible_desc(v)
+    }
 
 
 def parse_go_tools(text: str) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for rx in (_GO_NEW_TOOL_T_RE, _GO_NEW_TOOL_RE, _GO_NEW_TOOL_BACKTICK):
         for name, desc in rx.findall(text):
-            d = _unescape(desc)
-            if _is_plausible_desc(d):
-                out[name] = d
+            _record(out, name, _unescape(desc))
+    for m in _GO_MCP_TOOL_STRUCT_RE.finditer(text):
+        name = m.group(1)
+        desc = m.group(2) or m.group(3) or m.group(4) or ""
+        _record(out, name, _unescape(desc))
     return out
 
 
@@ -340,16 +471,30 @@ def parse_tools_from_text(text: str, *, path_hint: str = "") -> Dict[str, str]:
     # Prefer suffix of relative path (never absolute path parts like /tmp/...)
     base = hint.rsplit("/", 1)[-1] if hint else ""
     out: Dict[str, str] = {}
-    if base.endswith((".json", ".jsonc")) or text.lstrip().startswith(("{", "[")):
+    if base.endswith((".json", ".jsonc")) or "openapi" in base or text.lstrip().startswith(
+        ("{", "[")
+    ):
         out.update(parse_json_tools(text))
-    if base.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")) or any(
+    if base.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts")) or any(
         s in text
-        for s in ("server.tool", "registerTool", "ListToolsRequestSchema")
+        for s in (
+            "server.tool",
+            "registerTool",
+            "ListToolsRequestSchema",
+            "defineTool",
+            "addTool",
+            "export const description",
+        )
     ):
         out.update(parse_js_ts_tools(text))
     if base.endswith(".py") or "@mcp.tool" in text or "Tool(" in text:
         out.update(parse_python_tools(text))
-    if base.endswith(".go") or "NewTool(" in text or "WithDescription(" in text:
+    if (
+        base.endswith(".go")
+        or "NewTool(" in text
+        or "WithDescription(" in text
+        or "mcp.Tool{" in text
+    ):
         out.update(parse_go_tools(text))
     if not out:
         # Fall back carefully — still filter junk
@@ -361,6 +506,7 @@ def parse_tools_from_text(text: str, *, path_hint: str = "") -> Dict[str, str]:
         k: v
         for k, v in out.items()
         if k
+        and not _is_helper_name(k)
         and _is_plausible_desc(v)
         and not k.startswith("@")
         and "/" not in k
@@ -376,11 +522,14 @@ SOURCE_GLOBS = (
     "**/*.jsx",
     "**/*.mjs",
     "**/*.cjs",
+    "**/*.mts",
     "**/*.py",
     "**/*.go",
     "**/tools.json",
     "**/manifest.json",
     "**/server.json",
+    "**/*openapi*.json",
+    "**/openapi.json",
 )
 
 _SKIP_PARTS = {
@@ -395,6 +544,11 @@ _SKIP_PARTS = {
     "tests",
     "__tests__",
     "third-party",
+    "examples",
+    "example",
+    "fixtures",
+    "e2e",
+    "docs",
 }
 
 

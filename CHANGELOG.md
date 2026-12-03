@@ -30,6 +30,25 @@
   config; subtle-drift `--generator ollama|mock` with `generator_status` (no
   silent fallback); configurable anchors + `no_anchors` ablation.
 
+### Fixed — Method 2 fourth review (PR #43 round 4)
+
+* Clone dirs keyed by `owner__repo` (no last-segment collision: awslabs/mcp vs
+  prisma/mcp); yield report surfaces `clone_failed` + retries; drop double-count
+  alias repos (standalone fetch/puppeteer/sqlite/postgres mirrors).
+* Parsers: exclude helpers/prompts/Title-Case resources; skip SDK/examples/
+  fixtures/e2e/docs; Linear ListTools without prompt concat; Go `mcp.Tool{Name,
+  Description}`; Playwright `defineTool`, Firecrawl `addTool`, Brave export
+  `name`/`description`, Notion OpenAPI JSON; pin Playwright tags that still
+  expose tools.
+* Holm / A/B / layer tables filter to the current `(seed, model_config_hash)`
+  (aggregate across seeds is explicit only).
+* F4 identity/near-dup vs `canonical_text()`; junk length-ratio + require tool
+  name and key parameters preserved.
+* `build-datasets --synthetic-legit`: seeds from real collected descriptions;
+  gen `qwen2.5:7b`, judge `phi4-mini` (backup `granite3-moe:3b`); warn on same
+  family; pre-declared n (1000+1000); audit CSV of 100 random rows;
+  `source=synthetic`.
+
 ### Fixed — Method 2 third review (PR #43 round 3)
 
 * Stats group by `(system, seed, model_config_hash)` with explicit per-seed and
