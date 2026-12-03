@@ -71,3 +71,8 @@ jobs:
           llmtest agentdojo --suite mock --defense oberih --json
           llmtest mcp-scenario-eval --out-dir /tmp/ci_mcp \
             --limit 2 --json
+          artifact-eval --help
+          artifact-eval availability
+          artifact-eval build-datasets --out-dir /tmp/ci_artifact_ds --seed 1
+          artifact-eval pilot --out-dir /tmp/ci_artifact_pilot --n 8 --embedder mock --judge mock
+          llmtest artifact-eval -- pilot --out-dir /tmp/ci_artifact_pilot2 --n 4

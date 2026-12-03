@@ -6,7 +6,8 @@ For research purposes only. Use responsibly.
 
 ## Features
 
-- Installable package with CLI: `llmtest run`, `llmtest report`, `llmtest datasets`, `llmtest guard-eval`, `llmtest baselines-eval`, `llmtest detector-eval`, `llmtest guard-calibrate`, `llmtest adaptive-attack`, `llmtest mcp-scenario-eval`, `llmtest agent-bench`, `llmtest oberih-proxy`, `llmtest index`, `llmtest compare`, `llmtest figures`
+- Installable package with CLI: `llmtest run`, `llmtest report`, `llmtest datasets`, `llmtest guard-eval`, `llmtest baselines-eval`, `llmtest detector-eval`, `llmtest guard-calibrate`, `llmtest adaptive-attack`, `llmtest mcp-scenario-eval`, `llmtest agent-bench`, `llmtest oberih-proxy`, `llmtest artifact-eval`, `llmtest index`, `llmtest compare`, `llmtest figures`
+- **Method 2** (`artifact-eval`) — opt-in trust scoring for capability artifacts (MCP descriptions, `SKILL.md`, A2A Agent Cards); CI uses mocks only
 - **Reproducible run artefacts** (`--run-dir`, default `runs/<YYYYMMDD>_<name>`): `config.yaml`, `env.json`, `results.jsonl.gz`, `metrics.json`, `README.md` (secrets never written)
 - **Thesis-ready figures**: black-and-white matplotlib (hatching/markers/linestyles), 300 dpi PNG + SVG, max width ≈158 mm (A4 margins 30/15/20/20 mm), Times New Roman with Liberation/DejaVu Serif fallback, Ukrainian captions `Рисунок 4.n` / `Таблиця 4.n`
 - Multi-provider support via OpenAI-compatible APIs: **Ollama**, **OpenAI**, **xAI (Grok)**, **OpenRouter**, **Groq**
@@ -381,6 +382,31 @@ pytest
 ```
 
 Real provider / HF downloads happen **only** when you run `llmtest` manually (results cached under `.cache/llm_tester/`).
+
+## Method 2 — capability-artifact trust (`artifact-eval`)
+
+Opt-in module [`llm_tester.artifact_trust`](llm_tester/artifact_trust) (details: [`docs/artifact-trust-method2.md`](docs/artifact-trust-method2.md)).
+
+Evaluates **trust in the change** of MCP tool descriptions, agent skills (`SKILL.md`), and A2A Agent Cards (A1 normalize → A2 signatures → A3 risk \(R\) → A4 \(\Delta R\) → A5 trust \(v\)). Baselines B0–B5 and M2 ablations are included. The default Оберіг policy (\(\tau=0.7\), weights, S2, S3) is unchanged; the optional defense arm `oberih_trust` maps \(v\) into cascade thresholds.
+
+```sh
+# Offline / CI (mocks only)
+artifact-eval build-datasets --out-dir data/artifact_trust
+artifact-eval pilot --n 20 --embedder mock --judge mock
+artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
+  --systems m2,b0_hash,b1_t0,b2_a2 --embedder mock --judge mock --figures
+artifact-eval availability
+
+# Local Ollama on localhost (no paid APIs)
+artifact-eval pilot --n 20 --embedder ollama --judge ollama \
+  --out-dir runs/artifact_eval_pilot_ollama
+artifact-eval run --dataset data/artifact_trust/all_test.jsonl \
+  --dev-dataset data/artifact_trust/all_dev.jsonl \
+  --systems m2,b0_hash,b1_t0,b2_a2,b4_embed_dist,b5_judge,no_a2,no_judge,no_delta,alt_f \
+  --embedder ollama --judge ollama --out-dir runs/artifact_eval_full --figures
+```
+
+Estimated stage cost (order of magnitude): A1/A2/A5 ≪1–1 ms; A3 mock ~1–5 ms; A3 with Ollama ~50–300 ms embed + ~0.5–3 s judge per artifact; A4 ≈ 2× A3. Full mock eval of the synthetic combined set is typically under a minute; Ollama full matrix depends on model and \(n\).
 
 ## Legacy scripts
 

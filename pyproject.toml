@@ -65,6 +65,7 @@ all = [
 
 [project.scripts]
 llmtest = "llm_tester.cli:main"
+artifact-eval = "llm_tester.artifact_trust.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["llm_tester*"]

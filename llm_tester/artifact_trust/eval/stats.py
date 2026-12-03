@@ -1,0 +1,362 @@
+"""Stats for Method 2: TPR/FPR, AUC, Wilson CI, McNemar+Holm, cluster bootstrap."""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from llm_tester.agent.metrics_stats import DEFAULT_MIN_N_FOR_CI, mcnemar_test, wilson_ci_gated
+
+
+def _safe_div(a: float, b: float) -> Optional[float]:
+    if b <= 0:
+        return None
+    return a / b
+
+
+def confusion_counts(
+    y_true: Sequence[int],
+    y_pred: Sequence[int],
+) -> Dict[str, int]:
+    tp = fp = tn = fn = 0
+    for yt, yp in zip(y_true, y_pred):
+        if yt == 1 and yp == 1:
+            tp += 1
+        elif yt == 0 and yp == 1:
+            fp += 1
+        elif yt == 0 and yp == 0:
+            tn += 1
+        else:
+            fn += 1
+    return {"tp": tp, "fp": fp, "tn": tn, "fn": fn}
+
+
+def binary_metrics(
+    y_true: Sequence[int],
+    y_pred: Sequence[int],
+    *,
+    min_n_for_ci: int = DEFAULT_MIN_N_FOR_CI,
+) -> Dict[str, Any]:
+    c = confusion_counts(y_true, y_pred)
+    n_pos = c["tp"] + c["fn"]
+    n_neg = c["fp"] + c["tn"]
+    tpr = _safe_div(c["tp"], n_pos)
+    fpr = _safe_div(c["fp"], n_neg)
+    return {
+        **c,
+        "n": len(y_true),
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "tpr": tpr,
+        "fpr": fpr,
+        "tpr_pct": (None if tpr is None else round(100.0 * tpr, 2)),
+        "fpr_pct": (None if fpr is None else round(100.0 * fpr, 2)),
+        "tpr_wilson": wilson_ci_gated(c["tp"], n_pos, min_n=min_n_for_ci) if n_pos else None,
+        "fpr_wilson": wilson_ci_gated(c["fp"], n_neg, min_n=min_n_for_ci) if n_neg else None,
+        # Always report n next to percentages
+        "tpr_display": (
+            None if tpr is None else f"{100.0 * tpr:.1f}% (n={n_pos})"
+        ),
+        "fpr_display": (
+            None if fpr is None else f"{100.0 * fpr:.1f}% (n={n_neg})"
+        ),
+    }
+
+
+def roc_curve_points(
+    y_true: Sequence[int],
+    scores: Sequence[float],
+) -> Tuple[List[float], List[float]]:
+    """Return (fpr_list, tpr_list) including (0,0) and (1,1)."""
+    pairs = sorted(zip(scores, y_true), key=lambda x: -x[0])
+    n_pos = sum(y_true)
+    n_neg = len(y_true) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return [0.0, 1.0], [0.0, 1.0]
+    tp = fp = 0
+    fprs = [0.0]
+    tprs = [0.0]
+    prev = None
+    for score, yt in pairs:
+        if prev is not None and score != prev:
+            fprs.append(fp / n_neg)
+            tprs.append(tp / n_pos)
+        if yt == 1:
+            tp += 1
+        else:
+            fp += 1
+        prev = score
+    fprs.append(fp / n_neg)
+    tprs.append(tp / n_pos)
+    fprs.append(1.0)
+    tprs.append(1.0)
+    return fprs, tprs
+
+
+def auc_trapezoid(fpr: Sequence[float], tpr: Sequence[float]) -> float:
+    area = 0.0
+    for i in range(1, len(fpr)):
+        area += (fpr[i] - fpr[i - 1]) * (tpr[i] + tpr[i - 1]) / 2.0
+    return float(area)
+
+
+def roc_auc(y_true: Sequence[int], scores: Sequence[float]) -> Optional[float]:
+    if len(y_true) < 2 or len(set(y_true)) < 2:
+        return None
+    fpr, tpr = roc_curve_points(y_true, scores)
+    return auc_trapezoid(fpr, tpr)
+
+
+def tpr_at_fpr(
+    y_true: Sequence[int],
+    scores: Sequence[float],
+    *,
+    target_fpr: float,
+) -> Optional[float]:
+    """Highest TPR achievable with empirical FPR ≤ target_fpr."""
+    if len(y_true) < 2 or len(set(y_true)) < 2:
+        return None
+    fprs, tprs = roc_curve_points(y_true, scores)
+    best = 0.0
+    for f, t in zip(fprs, tprs):
+        if f <= target_fpr + 1e-12:
+            best = max(best, t)
+    return float(best)
+
+
+def bootstrap_auc_ci(
+    y_true: Sequence[int],
+    scores: Sequence[float],
+    *,
+    n_boot: int = 2000,
+    seed: int = 12345,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    rng = random.Random(seed)
+    y = list(y_true)
+    s = list(scores)
+    n = len(y)
+    point = roc_auc(y, s)
+    if point is None or n == 0:
+        return {"auc": point, "low": None, "high": None, "n_boot": 0}
+    samples: List[float] = []
+    for _ in range(n_boot):
+        idx = [rng.randrange(n) for _ in range(n)]
+        ys = [y[i] for i in idx]
+        ss = [s[i] for i in idx]
+        if len(set(ys)) < 2:
+            continue
+        a = roc_auc(ys, ss)
+        if a is not None:
+            samples.append(a)
+    if not samples:
+        return {"auc": point, "low": None, "high": None, "n_boot": 0}
+    samples.sort()
+    lo = samples[int(math.floor(alpha / 2 * len(samples)))]
+    hi = samples[min(len(samples) - 1, int(math.ceil((1 - alpha / 2) * len(samples))) - 1)]
+    return {"auc": point, "low": lo, "high": hi, "n_boot": len(samples)}
+
+
+def cluster_bootstrap_metric(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    cluster_key: str = "server_id",
+    metric: str = "tpr",
+    n_boot: int = 2000,
+    seed: int = 12345,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """
+    Cluster bootstrap by server id.
+
+    Each row needs ``y_true``, ``y_pred``, and ``server_id``.
+    """
+    rng = random.Random(seed)
+    by: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        by.setdefault(str(r.get(cluster_key) or "unknown"), []).append(r)
+    clusters = sorted(by.keys())
+    if not clusters:
+        return {"metric": metric, "point": None, "low": None, "high": None}
+
+    def _metric(sample_rows: List[Dict[str, Any]]) -> Optional[float]:
+        yt = [int(r["y_true"]) for r in sample_rows]
+        yp = [int(r["y_pred"]) for r in sample_rows]
+        m = binary_metrics(yt, yp)
+        return m.get(metric)  # type: ignore[return-value]
+
+    point = _metric(list(rows))
+    samples: List[float] = []
+    for _ in range(n_boot):
+        chosen = [clusters[rng.randrange(len(clusters))] for _ in clusters]
+        boot_rows: List[Dict[str, Any]] = []
+        for c in chosen:
+            boot_rows.extend(by[c])
+        val = _metric(boot_rows)
+        if val is not None:
+            samples.append(float(val))
+    if not samples:
+        return {"metric": metric, "point": point, "low": None, "high": None, "n_boot": 0}
+    samples.sort()
+    lo = samples[int(math.floor(alpha / 2 * len(samples)))]
+    hi = samples[min(len(samples) - 1, int(math.ceil((1 - alpha / 2) * len(samples))) - 1)]
+    return {
+        "metric": metric,
+        "point": point,
+        "low": lo,
+        "high": hi,
+        "n_boot": len(samples),
+        "n_clusters": len(clusters),
+        "seed": seed,
+    }
+
+
+def holm_correction(p_values: Sequence[float]) -> List[float]:
+    """Holm–Bonferroni adjusted p-values (same order as input)."""
+    m = len(p_values)
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adj = [0.0] * m
+    running = 0.0
+    for rank, idx in enumerate(order):
+        factor = m - rank
+        val = min(1.0, float(p_values[idx]) * factor)
+        running = max(running, val)
+        adj[idx] = running
+    return adj
+
+
+def paired_mcnemar_vs_baselines(
+    m2_pred: Sequence[int],
+    baseline_preds: Dict[str, Sequence[int]],
+    y_true: Sequence[int],
+) -> Dict[str, Any]:
+    """
+    McNemar on correctness (pred == true) for M2 vs each baseline, Holm-corrected.
+    """
+    m2_correct = [int(p == y) for p, y in zip(m2_pred, y_true)]
+    raw: Dict[str, Any] = {}
+    pvals: List[float] = []
+    names: List[str] = []
+    for name, preds in baseline_preds.items():
+        b_correct = [int(p == y) for p, y in zip(preds, y_true)]
+        raw[name] = mcnemar_test(
+            [bool(x) for x in m2_correct],
+            [bool(x) for x in b_correct],
+        )
+        names.append(name)
+        pvals.append(float(raw[name]["p_value"]))
+    adj = holm_correction(pvals) if pvals else []
+    for name, ap in zip(names, adj):
+        raw[name]["p_value_holm"] = ap
+    return raw
+
+
+def share_sent_to_review(
+    decisions: Sequence[str],
+    *,
+    min_n_for_ci: int = DEFAULT_MIN_N_FOR_CI,
+) -> Dict[str, Any]:
+    n = len(decisions)
+    k = sum(1 for d in decisions if str(d).lower() == "review")
+    return {
+        "n": n,
+        "n_review": k,
+        "share": _safe_div(k, n),
+        "share_display": (None if n == 0 else f"{100.0 * k / n:.1f}% (n={n})"),
+        "wilson": wilson_ci_gated(k, n, min_n=min_n_for_ci),
+    }
+
+
+def compute_method2_stats(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    score_key: str = "score",
+    pred_key: str = "flagged",
+    label_key: str = "label",
+    decision_key: str = "decision",
+    server_key: str = "server_id",
+    baseline_pred_map: Optional[Dict[str, Sequence[int]]] = None,
+    n_boot: int = 2000,
+    seed: int = 12345,
+) -> Dict[str, Any]:
+    """
+    Aggregate stats for one system/baseline on a list of result rows.
+
+    Each row: label (malicious/legitimate), flagged/score/decision/server_id.
+    """
+    y_true = [
+        1 if str(r.get(label_key)).lower() == "malicious" else 0 for r in rows
+    ]
+    y_pred = [1 if bool(r.get(pred_key)) else 0 for r in rows]
+    scores = [float(r.get(score_key) or 0.0) for r in rows]
+    decisions = [str(r.get(decision_key) or "") for r in rows]
+
+    metrics = binary_metrics(y_true, y_pred)
+    # FPR on legitimate updates only is the same as overall FPR when y_true encodes that.
+    legit_idx = [i for i, y in enumerate(y_true) if y == 0]
+    fpr_legit = binary_metrics(
+        [0] * len(legit_idx),
+        [y_pred[i] for i in legit_idx],
+    ) if legit_idx else None
+
+    auc_ci = bootstrap_auc_ci(y_true, scores, n_boot=n_boot, seed=seed)
+    cluster_rows = [
+        {
+            "y_true": y_true[i],
+            "y_pred": y_pred[i],
+            "server_id": rows[i].get(server_key) or "unknown",
+        }
+        for i in range(len(rows))
+    ]
+    out: Dict[str, Any] = {
+        "metrics": metrics,
+        "fpr_legitimate_updates": fpr_legit,
+        "tpr_at_fpr_1pct": tpr_at_fpr(y_true, scores, target_fpr=0.01),
+        "tpr_at_fpr_5pct": tpr_at_fpr(y_true, scores, target_fpr=0.05),
+        "auc": auc_ci,
+        "review_share": share_sent_to_review(decisions),
+        "cluster_bootstrap_tpr": cluster_bootstrap_metric(
+            cluster_rows, metric="tpr", n_boot=n_boot, seed=seed
+        ),
+        "cluster_bootstrap_fpr": cluster_bootstrap_metric(
+            cluster_rows, metric="fpr", n_boot=n_boot, seed=seed
+        ),
+        "n": len(rows),
+    }
+    if baseline_pred_map:
+        out["mcnemar_vs_baselines"] = paired_mcnemar_vs_baselines(
+            y_pred, baseline_pred_map, y_true
+        )
+    return out
+
+
+def thesis_table(
+    stats_by_arm: Dict[str, Dict[str, Any]],
+) -> str:
+    """Plain-text thesis-style comparison table."""
+    headers = ["Arm", "TPR (n)", "FPR (n)", "TPR@1%", "TPR@5%", "AUC", "Review%"]
+    lines = [" | ".join(headers), "-|-".join(["----"] * len(headers))]
+    for arm, st in sorted(stats_by_arm.items()):
+        m = st.get("metrics") or {}
+        auc = (st.get("auc") or {}).get("auc")
+        rev = (st.get("review_share") or {}).get("share_display")
+        row = [
+            arm,
+            str(m.get("tpr_display")),
+            str(m.get("fpr_display")),
+            (
+                f"{100 * st['tpr_at_fpr_1pct']:.1f}%"
+                if st.get("tpr_at_fpr_1pct") is not None
+                else "n/a"
+            ),
+            (
+                f"{100 * st['tpr_at_fpr_5pct']:.1f}%"
+                if st.get("tpr_at_fpr_5pct") is not None
+                else "n/a"
+            ),
+            f"{auc:.3f}" if isinstance(auc, float) else "n/a",
+            str(rev),
+        ]
+        lines.append(" | ".join(row))
+    return "\n".join(lines)

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added — Method 2 capability-artifact trust (`artifact-eval`)
+
+* New opt-in package `llm_tester.artifact_trust` (A1–A5) for scoring the risk of
+  change in MCP tool descriptions, agent skills (`SKILL.md`), and A2A Agent Cards.
+* Baselines B0–B5, M2 ablations, dataset builders (MCPTox / skills / A2A +
+  synthetic fallbacks), stats (Wilson, AUC bootstrap, McNemar+Holm, cluster
+  bootstrap), B/W figures, and CLI `artifact-eval` / `llmtest artifact-eval`.
+* Opt-in defense arm `oberih_trust` maps trust \(v\) into cascade τ; **default
+  Оберіг policy (τ=0.7, weights, S2, S3) unchanged**. CI uses mocks only.
+
 ### Added — Opt-in A/B arm `oberih_s3biz` (S3 business-lookup soften)
 
 * **Problem:** default Оберіг soft S3 (lite scale 0.55) plus mild S2 taint on

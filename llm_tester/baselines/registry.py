@@ -137,6 +137,15 @@ def build_baseline(
 
         if is_s3biz_defense(name):
             guard.policy.s3_biz_lookup = True
+        from llm_tester.sentinel.branding import is_trust_defense
+
+        if is_trust_defense(name):
+            from llm_tester.artifact_trust.oberih_trust import build_oberih_trust
+
+            return build_oberih_trust(
+                base_policy=guard.policy,
+                llm_provider=llm_provider,
+            )
         return guard
     raise ValueError(
         f"Unknown baseline {name!r}. Choose from: {', '.join(BASELINE_NAMES)}"
