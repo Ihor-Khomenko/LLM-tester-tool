@@ -456,11 +456,29 @@ def collect_repo_commit_pairs(
     # Oldest → newest
     shas = list(reversed(shas))
     if len(shas) < 2:
+        # Still emit single-version negatives from HEAD when history is too short
+        # for update pairs (common for archived / rarely touched subdirs).
+        single: List[ArtifactPair] = []
+        try:
+            head_tools = extract_tools_from_tree(
+                (repo_dir / subdir) if subdir else repo_dir
+            )
+            if head_tools:
+                single = _single_version_benigns(
+                    head_tools,
+                    repo_id=repo_id,
+                    version_tag="HEAD",
+                    git_url=git_url,
+                    subdir=subdir,
+                    collector="git_commits",
+                )
+        except Exception:
+            single = []
         return {
             "pairs": [],
-            "single_version": [],
+            "single_version": single,
             "n_pairs": 0,
-            "n_single_version": 0,
+            "n_single_version": len(single),
             "repo_id": repo_id,
             "git_url": git_url,
             "subdir": subdir,

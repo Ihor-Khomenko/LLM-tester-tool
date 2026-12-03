@@ -84,100 +84,67 @@
       "id": "mcp-archived-brave-search",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/brave-search",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-github",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/github",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-gitlab",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/gitlab",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-postgres",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/postgres",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-sqlite",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/sqlite",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-puppeteer",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/puppeteer",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-redis",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/redis",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-sentry",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/sentry",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-slack",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/slack",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-gdrive",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/gdrive",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "mcp-archived-google-maps",
       "git_url": "https://github.com/modelcontextprotocol/servers-archived.git",
       "subdir": "src/google-maps",
-      "tags": [
-        "2025.1.17",
-        "2025.4.24"
-      ]
+      "tags": []
     },
     {
       "id": "github-mcp-server",
@@ -238,9 +205,9 @@
       ]
     },
     {
-      "id": "awslabs-core-mcp",
+      "id": "awslabs-documentation-mcp",
       "git_url": "https://github.com/awslabs/mcp.git",
-      "subdir": "src/core-mcp-server",
+      "subdir": "src/aws-documentation-mcp-server",
       "tags": [
         "2025.10.20251001171005",
         "2025.11.20251120134931"
@@ -457,8 +424,9 @@
       "git_url": "https://github.com/modelcontextprotocol/typescript-sdk.git",
       "subdir": "src/examples",
       "tags": [
-        "0.5.0",
-        "0.6.1"
+        "1.10.0",
+        "1.10.1",
+        "1.12.0"
       ]
     },
     {
