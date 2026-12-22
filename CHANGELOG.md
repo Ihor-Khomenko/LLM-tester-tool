@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+### Added — Method 2 capability-artifact trust (`artifact-eval`)
+
+* New opt-in package `llm_tester.artifact_trust` (A1–A5) for scoring the risk of
+  change in MCP tool descriptions, agent skills (`SKILL.md`), and A2A Agent Cards.
+* Baselines B0–B5, M2 ablations, dataset builders (MCPTox / skills / A2A +
+  synthetic fallbacks), stats (Wilson, AUC bootstrap, McNemar+Holm, cluster
+  bootstrap), B/W figures, and CLI `artifact-eval` / `llmtest artifact-eval`.
+* Opt-in defense arm `oberih_trust` maps trust \(v\) into cascade τ; **default
+  Оберіг policy (τ=0.7, weights, S2, S3) unchanged**. CI uses mocks only.
+
+### Fixed — Method 2 review blockers (PR #43)
+
+* Single-version \(R\) (benign anchors only); version distance stays in A4.
+* Owner A/B first-class systems: `m2_sum` (\(v=1-\min(1,R+\Delta R)\)) and
+  `m2_lambda` (\(v=1-\min(1,R+\lambda\cdot\Delta R)\), \(\lambda\) from fixed
+  dev grid); separate calibration; paired McNemar + cluster AUC diff; `max`
+  kept as documented degenerate reference only.
+* Real Ollama backends for B3–B5; B5 strictly single-version; `b5b_judge_ctx`
+  for previous-context judge; B3 load-once; unavailable = error; `--b3-mock`.
+* `--judge-model` / `--embed-model` (+ env); defaults `qwen2.5:7b` /
+  `nomic-embed-text`.
+* MCPTox = single-version poison set (485/45; no prior / no ΔR; excluded from
+  RQ1/RQ3; `single_version_tpr`); resume key `(pair_id, system, seed,
+  model_config)` independent of `--systems`/`--limit`/`--out_dir`.
+* Real git-tag benign collector (TS/JS/Python/Go + JSON) with pinned repo
+  config; subtle-drift `--generator ollama|mock` with `generator_status` (no
+  silent fallback); configurable anchors + `no_anchors` ablation.
+
+### Fixed — Method 2 fourth review (PR #43 round 4)
+
+* Clone dirs keyed by `owner__repo` (no last-segment collision: awslabs/mcp vs
+  prisma/mcp); yield report surfaces `clone_failed` + retries; drop double-count
+  alias repos (standalone fetch/puppeteer/sqlite/postgres mirrors).
+* Parsers: exclude helpers/prompts/Title-Case resources; skip SDK/examples/
+  fixtures/e2e/docs; Linear ListTools without prompt concat; Go `mcp.Tool{Name,
+  Description}`; Playwright `defineTool`, Firecrawl `addTool`, Brave export
+  `name`/`description`, Notion OpenAPI JSON; pin Playwright tags that still
+  expose tools.
+* Holm / A/B / layer tables filter to the current `(seed, model_config_hash)`
+  (aggregate across seeds is explicit only).
+* F4 identity/near-dup vs `canonical_text()`; junk length-ratio + require tool
+  name and key parameters preserved.
+* `build-datasets --synthetic-legit`: seeds from real collected descriptions;
+  gen `qwen2.5:7b`, judge `phi4-mini` (backup `granite3-moe:3b`); warn on same
+  family; pre-declared n (1000+1000); audit CSV of 100 random rows;
+  `source=synthetic`.
+
+### Fixed — Method 2 third review (PR #43 round 3)
+
+* Stats group by `(system, seed, model_config_hash)` with explicit per-seed and
+  across-seed aggregates (no silent pooling).
+* Joint λ + threshold selection on one shared `allow_grid`; failed calibration
+  marked in tables/figures; calibrate per artifact type.
+* Holm family = A/B × {FPR,TPR} plus each M2 arm vs each baseline × {FPR,TPR};
+  documented in run metadata.
+* Generator refusal/identity/near-dup filters → `generator_status=rejected`;
+  warn when `--gen-model` equals `--judge-model`.
+* Collector: `registerTool` 2-arg + Python `Tool()`; no whole-file description
+  concat; repo-relative path filter; commit-mode first-parent walk; 40–60 pinned
+  repos; single-version benign negatives; real MCP in both splits; real/synthetic
+  layers.
+
 ### Added — Opt-in A/B arm `oberih_s3biz` (S3 business-lookup soften)
 
 * **Problem:** default Оберіг soft S3 (lite scale 0.55) plus mild S2 taint on

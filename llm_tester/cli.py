@@ -1368,6 +1368,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="First table number for Таблиця 4.n captions",
     )
+
+    ae = sub.add_parser(
+        "artifact-eval",
+        help=(
+            "Method 2 capability-artifact trust eval "
+            "(MCP / SKILL.md / A2A); see also the artifact-eval console script"
+        ),
+    )
+    ae.add_argument(
+        "artifact_argv",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded to artifact-eval (build-datasets|run|pilot|stats)",
+    )
     return parser
 
 
@@ -3056,6 +3069,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_compare(args)
     if args.command == "figures":
         return cmd_figures(args)
+    if args.command == "artifact-eval":
+        from llm_tester.artifact_trust.cli import main as artifact_eval_main
+
+        argv = list(args.artifact_argv or [])
+        if argv and argv[0] == "--":
+            argv = argv[1:]
+        return artifact_eval_main(argv)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

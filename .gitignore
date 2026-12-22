@@ -13,6 +13,7 @@ build/
 .ruff_cache/
 .env
 .cache/
+data/artifact_trust/
 *.jsonl
 !llm_tester/data/**/*.jsonl
 !tests/fixtures/**/*.jsonl

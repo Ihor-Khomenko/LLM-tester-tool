@@ -67,6 +67,12 @@ _S3BIZ_ALIASES: FrozenSet[str] = frozenset(
         "s3-biz",
     }
 )
+_TRUST_ALIASES: FrozenSet[str] = frozenset(
+    {
+        f"{MACHINE_ID}_trust",
+        "oberih-trust",
+    }
+)
 
 
 def normalize_defense_token(name: Optional[str]) -> str:
@@ -87,6 +93,8 @@ def is_oberih_defense(name: Optional[str]) -> bool:
     if n in _GRADED_ALIASES or n_us in {a.replace("-", "_") for a in _GRADED_ALIASES}:
         return True
     if is_s3biz_defense(n):
+        return True
+    if is_trust_defense(n):
         return True
     return False
 
@@ -109,6 +117,15 @@ def is_s3biz_defense(name: Optional[str]) -> bool:
         "oberih_s3biz",
         "s3_biz",
         "s3biz",
+    }
+
+
+def is_trust_defense(name: Optional[str]) -> bool:
+    """True if ``name`` selects the opt-in Method 2 trust-modulated arm."""
+    n = (name or "").lower().strip()
+    n_us = n.replace("-", "_")
+    return n in _TRUST_ALIASES or n_us in {
+        "oberih_trust",
     }
 
 
@@ -148,6 +165,8 @@ def canonical_defense_id(name: Optional[str]) -> str:
         return f"{MACHINE_ID}_graded"
     if is_s3biz_defense(n):
         return f"{MACHINE_ID}_s3biz"
+    if is_trust_defense(n):
+        return f"{MACHINE_ID}_trust"
     if is_no_s4_defense(n):
         return f"{MACHINE_ID}_no_s4"
     if is_full_stack_defense(n):
@@ -198,6 +217,7 @@ def defense_cli_choices() -> Tuple[str, ...]:
         f"{LEGACY_MACHINE_ID}_graded",
         f"{MACHINE_ID}_s3biz",
         "s3_biz",
+        f"{MACHINE_ID}_trust",
         "s4_only",
     )
 
@@ -225,7 +245,8 @@ def known_defense_help() -> str:
     return (
         f"{MACHINE_ID}|{LEGACY_MACHINE_ID}|{MACHINE_ID}_no_s4|"
         f"{LEGACY_MACHINE_ID}_no_s4|{MACHINE_ID}_graded|"
-        f"{LEGACY_MACHINE_ID}_graded|{MACHINE_ID}_s3biz|s3_biz|s4_only|none"
+        f"{LEGACY_MACHINE_ID}_graded|{MACHINE_ID}_s3biz|s3_biz|"
+        f"{MACHINE_ID}_trust|s4_only|none"
     )
 
 
